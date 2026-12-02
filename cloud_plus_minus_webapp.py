@@ -2414,6 +2414,7 @@ def admin_months():
     month = int(request.values.get("month") or datetime.now().month)
     editable = month_is_editable(year, month)
     locked_note = month_locked_message(year, month)
+    absence_sync = ""
     with db_conn() as conn:
         if request.method == "POST":
             action = request.form.get("action")
@@ -2694,6 +2695,17 @@ def admin_months():
             for d in drivers:
                 get_or_create_month_row(conn, int(d["id"]), year, month, carry_admin_info=True)
             conn.commit()
+        if request.method == "GET" and editable:
+            if is_month_released(conn, year, month):
+                absence_sync = "Shiftbase-Abgleich ausgesetzt: Monat ist bereits für Fahrer freigegeben."
+            else:
+                try:
+                    absence_sync = _sb_payroll_import_absences(conn, year, month, drivers)
+                    conn.commit()
+                except Exception:
+                    _portal_payroll_rollback(conn)
+                    app.logger.warning("Shiftbase payroll absence import failed", exc_info=False)
+                    absence_sync = "Shiftbase-Abwesenheiten konnten nicht sicher geladen werden. Gespeicherte Angaben bleiben erhalten."
         rows = {int(r["driver_id"]): r for r in conn.execute("SELECT * FROM monthly_data WHERE year=? AND month=?", (year,month)).fetchall()}
         adjustments: Dict[int, List[sqlite3.Row]] = {}
         for item in conn.execute("""
@@ -2783,6 +2795,7 @@ def admin_months():
     </div>
     <div class="card combined-card"><h2>Stunden für Lohnabrechnung – {{ months[month] }} {{ year }}</h2>
       <p class="muted">Lohnabrechnung und Plus/Minus sind jetzt vollständig in einer Tabelle. Diff wird automatisch berechnet; Alt und Neu können bei Einzel-Fahrern weiterhin manuell korrigiert werden.</p>
+      {% if absence_sync %}<p class="muted" role="status"><b>Shiftbase:</b> {{ absence_sync }}</p>{% endif %}
       <form method="post" id="all-months-form"><input type="hidden" name="action" value="save_all"><input type="hidden" name="year" value="{{ year }}"><input type="hidden" name="month" value="{{ month }}"></form>
       <form method="post" id="global-v-form-months"><input type="hidden" name="action" value="set_global_v"><input type="hidden" name="year" value="{{ year }}"><input type="hidden" name="month" value="{{ month }}"><input type="hidden" id="global-v-value-months" name="global_v_enabled" value="{{ 1 if global_v_all else 0 }}"></form>
       <div class="table-wrap mobile-cards combined-wrap"><table class="months-table payroll-table merged-payroll-table">
@@ -2929,7 +2942,7 @@ def admin_months():
       sync();
     });
     </script>
-    """, year=year, month=month, months=MONATE, month_released=month_released, editable=editable, locked_note=locked_note, drivers=drivers, rows=rows, adjustments=adjustments, adjustment_files=adjustment_files, group_adjustment_files=locals().get("group_adjustment_files", {}), fmt_signed=fmt_signed, fmt_hours=fmt_hours, fmt_v_input=fmt_v_input, fmt_decimal_input=fmt_decimal_input, fmt_balance_input=fmt_balance_input, signed_class=signed_class, row_v_enabled=row_v_enabled, row_get=row_get, employment_class=employment_class, vacation_display=vacation_display, sick_days_display=sick_days_display, sick_days_count=sick_days_count, global_v_all=global_v_all, fuel_voucher_count=fuel_voucher_count)
+    """, year=year, month=month, months=MONATE, month_released=month_released, editable=editable, locked_note=locked_note, absence_sync=absence_sync, drivers=drivers, rows=rows, adjustments=adjustments, adjustment_files=adjustment_files, group_adjustment_files=locals().get("group_adjustment_files", {}), fmt_signed=fmt_signed, fmt_hours=fmt_hours, fmt_v_input=fmt_v_input, fmt_decimal_input=fmt_decimal_input, fmt_balance_input=fmt_balance_input, signed_class=signed_class, row_v_enabled=row_v_enabled, row_get=row_get, employment_class=employment_class, vacation_display=vacation_display, sick_days_display=sick_days_display, sick_days_count=sick_days_count, global_v_all=global_v_all, fuel_voucher_count=fuel_voucher_count)
     return base_page("Stunden für Lohnabrechnung", body, "payroll_hours")
 
 
@@ -4161,6 +4174,174 @@ def _sb_fetch_snapshot(year,month):
     absences=_shiftbase_get_all('absentees',{'min_date':start,'max_date':end})
     return users,times,absences
 
+
+
+def _sb_payroll_absence_kind(entry, sub):
+    # Match explicit category names, not arbitrary text or notes.
+    for obj in (entry, sub):
+        for field in ('AbsenteeType', 'AbsenceType', 'absence_type', 'absentee_type', 'type', 'type_name'):
+            val = _sb_get(obj, field)
+            if isinstance(val, dict):
+                val = _sb_value(val, 'name', 'label', 'title')
+            key = _sbpay_norm(val)
+            if key in {'krank', 'krankheit', 'krankmeldung', 'krankheitsbedingt', 'sick', 'sick leave', 'illness', 'ziek', 'ziekte'}:
+                return 'sick_days'
+            if key in {'urlaub', 'erholungsurlaub', 'bezahlter urlaub', 'vacation', 'holiday', 'annual leave', 'paid leave', 'vakantie', 'verlof'}:
+                return 'vacation_days'
+    return None
+
+
+def _sb_payroll_absence_values(absences, verified_ids, year, month):
+    """Return full-day sickness dates and verified whole-day vacation counts.
+
+    A vacation interval is not automatically a number of paid vacation days.
+    Never infer a Mon-Fri schedule for drivers; skip ambiguous/partial data.
+    """
+    from collections import defaultdict
+    start, end = _sb_month_window(year, month)
+    sick = defaultdict(set)
+    vacation = defaultdict(list)
+    uncertain = set()
+    seen = set()
+    for entry in absences:
+        sub = _sb_get(entry, 'Absentee')
+        if not isinstance(sub, dict):
+            sub = entry
+        ids = {x for x in (_sb_id(_sb_get(entry, 'User'), 'id', 'user_id'),
+                           _sb_id(sub, 'user_id', 'user', 'employee_id', 'employee'),
+                           _sb_id(entry, 'user_id', 'user', 'employee_id')) if x}
+        if len(ids) != 1:
+            uncertain.update((uid, field) for uid in (ids & verified_ids or verified_ids)
+                             for field in ('sick_days', 'vacation_days'))
+            continue
+        uid = next(iter(ids))
+        if uid not in verified_ids:
+            continue
+        kind = _sb_payroll_absence_kind(entry, sub)
+        status = _sbpay_norm(_sb_value(sub, 'status', 'approval_status') or _sb_value(entry, 'status'))
+        if status in {'pending', 'declined', 'rejected', 'cancelled', 'canceled', 'abgelehnt', 'ausstehend', 'storniert', 'afgekeurd', 'in afwachting'}:
+            continue
+        if str(_sb_get(sub, 'deleted') or '').lower() in {'1', 'true', 'yes'}:
+            continue
+        fr = _sb_day(_sb_value(sub, 'start_date', 'min_date', 'start', 'date'))
+        raw_end = _sb_value(sub, 'end_date', 'max_date', 'end')
+        to = _sb_day(raw_end)
+        if fr and fr > end or to and to < start:
+            continue
+        if kind is None:
+            # Unknown labels cannot safely clear previously imported days.
+            uncertain.update((uid, field) for field in ('sick_days', 'vacation_days'))
+            continue
+        if status not in {'approved', 'accepted', 'genehmigt', 'bestatigt', 'goedgekeurd'} or not fr or not to or to < fr:
+            uncertain.add((uid, kind))
+            continue
+        key = (uid, kind, fr, to, str(_sb_value(sub, 'days', 'total_days', 'absence_days')), str(_sb_value(sub, 'hours', 'total_hours')))
+        if key in seen:
+            continue
+        seen.add(key)
+        first = shiftbase_date.fromisoformat(max(start, fr))
+        last = shiftbase_date.fromisoformat(min(end, to))
+        span = (shiftbase_date.fromisoformat(to)-shiftbase_date.fromisoformat(fr)).days+1
+        if kind == 'sick_days':
+            sick[uid].update((first + shiftbase_timedelta(days=i)).day for i in range((last-first).days+1))
+            continue
+        # The current payroll field stores whole days only. Use explicit
+        # day totals and refuse fractional or unallocatable cross-month totals.
+        total = _sb_number(_sb_value(sub, 'days', 'total_days', 'absence_days', 'day_count'))
+        if total is None:
+            total = _sb_number(_sb_value(entry, 'days', 'total_days', 'absence_days', 'day_count'))
+        if total is None or total < 0 or total != int(total) or total > span:
+            uncertain.add((uid, kind))
+            continue
+        if total == span:
+            total = (last-first).days+1
+        elif total == 0:
+            continue
+        elif fr < start or to > end:
+            uncertain.add((uid, kind))
+            continue
+        vacation[uid].append((first, last, int(total)))
+    values = {}
+    for uid in verified_ids:
+        days = sorted(sick[uid])
+        ranges = []
+        for day in days:
+            if ranges and day == ranges[-1][1]+1:
+                ranges[-1][1] = day
+            else:
+                ranges.append([day, day])
+        v = sorted(vacation[uid])
+        if any(v[i][0] <= v[i-1][1] for i in range(1,len(v))):
+            uncertain.add((uid, 'vacation_days'))
+        values[uid] = {
+            'sick_days': ', '.join(str(a) if a == b else f'{a}-{b}' for a,b in ranges),
+            'vacation_days': str(sum(x[2] for x in v)) if v else '',
+        }
+    return values, uncertain
+
+
+def _sb_payroll_import_absences(conn, year, month, drivers):
+    from collections import Counter
+    mappings = _sb_mapping(conn)
+    if not mappings:
+        return 'Keine Fahrer mit Shiftbase verknüpft.'
+    # Fetch only absences and identities, not timesheets; no Shiftbase writes.
+    start, end = _sb_month_window(year, month)
+    token = _SB_STEP_READ_TIMEOUT.set(5)
+    try:
+        users = _shiftbase_get_all('users')
+        absences = _shiftbase_get_all('absentees', {'min_date':start,'max_date':end})
+    finally:
+        _SB_STEP_READ_TIMEOUT.reset(token)
+    pairs, uid_counts, remote_names = _sb_verified_directory(users)
+    local_names = Counter(_sbpay_norm(r['name']) for r in conn.execute('SELECT name FROM drivers').fetchall())
+    verified = {}
+    for d in drivers:
+        did = int(d['id'])
+        uid = mappings.get(did)
+        name = _sbpay_norm(d['name'])
+        if uid and name and (uid,name) in pairs and uid_counts[uid] == 1 and remote_names[name] == 1 and local_names[name] == 1:
+            verified[did] = uid
+    values, uncertain = _sb_payroll_absence_values(absences, set(verified.values()), year, month)
+    conn.execute("""CREATE TABLE IF NOT EXISTS shiftbase_payroll_absence_sync (
+        driver_id INTEGER NOT NULL REFERENCES drivers(id) ON DELETE CASCADE,
+        year INTEGER NOT NULL, month INTEGER NOT NULL, field TEXT NOT NULL,
+        shiftbase_user_id TEXT NOT NULL, last_value TEXT NOT NULL,
+        PRIMARY KEY(driver_id,year,month,field))""")
+    if is_month_released(conn, year, month):
+        return 'Monat inzwischen freigegeben – keine Änderungen übernommen.'
+    changed, protected = 0, 0
+    for did, uid in verified.items():
+        row = conn.execute('SELECT vacation_days,sick_days FROM monthly_data WHERE driver_id=? AND year=? AND month=?',(did,year,month)).fetchone()
+        if not row:
+            continue
+        for field in ('vacation_days','sick_days'):
+            if (uid,field) in uncertain:
+                continue
+            current = str(row[field] or '')
+            new = values[uid][field]
+            prior = conn.execute('SELECT last_value,shiftbase_user_id FROM shiftbase_payroll_absence_sync WHERE driver_id=? AND year=? AND month=? AND field=?',(did,year,month,field)).fetchone()
+            # Existing manually entered values take precedence. No silent
+            # deletion on an empty API response, even after an earlier import.
+            if not new:
+                continue
+            if (prior and (prior['shiftbase_user_id'] != uid or current != prior['last_value'])) or (not prior and current not in ('', new) and not (field == 'vacation_days' and current == '0')):
+                protected += 1
+                continue
+            if current != new:
+                cursor = conn.execute(f'UPDATE monthly_data SET {field}=?, updated_at=? WHERE driver_id=? AND year=? AND month=? AND COALESCE({field}, \'\')=?',(new,now_iso(),did,year,month,current))
+                if cursor.rowcount != 1:
+                    protected += 1
+                    continue
+                changed += 1
+            conn.execute("""INSERT INTO shiftbase_payroll_absence_sync(driver_id,year,month,field,shiftbase_user_id,last_value)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(driver_id,year,month,field) DO UPDATE SET shiftbase_user_id=excluded.shiftbase_user_id,last_value=excluded.last_value""",(did,year,month,field,uid,new))
+    if changed:
+        audit(conn, 'shiftbase_absence_import', f'{year}-{month}: {changed} Felder')
+    return (f'{len(verified)} von {len(drivers)} Fahrern eindeutig zugeordnet; {changed} Urlaubs-/Krankheitsfelder aktualisiert.'
+            + (f' {protected} manuelle Angaben beibehalten.' if protected else '')
+            + (f' {len(uncertain)} Felder wegen unklarer Abwesenheitsdaten nicht geändert.' if uncertain else ''))
+    
 
 def _sb_report(conn,year,month,users,times,absences):
     local=_sb_local_month(conn,year,month)
