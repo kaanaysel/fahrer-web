@@ -3344,7 +3344,7 @@ def driver_month_detail(year:int, month:int):
             """, (did, year, month)).fetchall()
             group_name = ""
             group_mode = False
-    return render_template_string("""<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Monatsdetails</title><style>{{ css }}</style></head><body><main class="main"><div class="top"><div><div class="title">{{ months[month] }} {{ year }}</div><div class="subtitle">{{ group_name if group_mode else session['driver_name'] }}</div></div><div class="actions"><a class="btn small" href="{{ url_for('driver_months_for_year', year=year) }}">Zurück</a><a class="btn small" href="{{ url_for('driver_logout') }}">Logout</a></div></div><div class="card"><div class="grid grid-3"><div class="kpi">Stunden<b>{{ fmt_hours(r['worked_hours']) }}</b></div><div class="kpi">Abrechnung<b>{{ fmt_hours(r['payroll_hours']) }}</b></div><div class="kpi">V<b class="{{ '' if row_v_enabled(r) else 'zero' }}">{{ fmt_v_display(row_get(r, 'v_note', ''), row_get(r, 'v_enabled', 0), True) }}</b></div><div class="kpi">Zuschüsse<b>{{ fmt_hours(r['bonus_hours']) }}</b><span class="muted">{{ r['bonus_comment'] or '-' }}</span></div><div class="kpi">Abzüge<b>{{ fmt_hours(r['deduction_hours']) }}</b><span class="muted">{{ r['deduction_comment'] or '-' }}</span></div><div class="kpi">Differenz<b class="{{ signed_class(r['difference_hours']) }}">{{ fmt_signed(r['difference_hours']) }}</b></div><div class="kpi">Alter Stand<b>{{ fmt_signed(r['previous_balance']) }}</b></div><div class="kpi">Neuer Stand<b class="{{ signed_class(r['new_balance']) }}">{{ fmt_signed(r['new_balance']) }}</b></div></div><h3>Einzelne Zuschüsse / Abzüge</h3>{% if items %}{% for it in items %}<div class="item-row"><span class="{{ 'pos' if it['kind']=='bonus' else 'neg' }}">{{ '+' if it['kind']=='bonus' else '-' }}{{ fmt_hours(it['hours']) }}</span><span>{{ it['note'] }}</span></div>{% endfor %}{% else %}<p class="muted">Keine Positionen vorhanden.</p>{% endif %}{% if group_mode %}<p><a class="btn primary" style="width:auto;margin-top:14px" href="{{ url_for('download_group_pdf', year=year, month=month) }}">Plus/Minus-PDF herunterladen</a></p>{% elif doc %}<p><a class="btn primary" style="width:auto;margin-top:14px" href="{{ url_for('download_pdf', document_id=doc['id']) }}">Plus/Minus-PDF herunterladen</a></p>{% endif %}{% if has_payroll %}<p><a class="btn primary" style="width:auto" href="{{ url_for('driver_payroll_pdf', year=year, month=month) }}">Lohnabrechnung PDF herunterladen</a></p>{% endif %}</div></main></body></html>""", css=BASE_CSS, has_payroll=has_payroll, r=r, doc=doc, items=items, year=year, month=month, months=MONATE, fmt_hours=fmt_hours, fmt_signed=fmt_signed, signed_class=signed_class, group_mode=group_mode, group_name=group_name, row_v_enabled=row_v_enabled, row_get=row_get, fmt_v_display=fmt_v_display)
+    return render_template_string("""<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Monatsdetails</title><style>{{ css }}</style></head><body><main class="main"><div class="top"><div><div class="title">{{ months[month] }} {{ year }}</div><div class="subtitle">{{ group_name if group_mode else session['driver_name'] }}</div></div><div class="actions"><a class="btn small" href="{{ url_for('driver_months_for_year', year=year) }}">Zurück</a><a class="btn small" href="{{ url_for('driver_logout') }}">Logout</a></div></div><div class="card"><div class="grid grid-3"><div class="kpi">Stunden<b>{{ fmt_hours(r['worked_hours']) }}</b></div><div class="kpi">Abrechnung<b>{{ fmt_hours(r['payroll_hours']) }}</b></div><div class="kpi">V<b class="{{ '' if row_v_enabled(r) else 'zero' }}">{{ fmt_v_display(row_get(r, 'v_note', ''), row_get(r, 'v_enabled', 0), True) }}</b></div><div class="kpi">Zuschüsse<b>{{ fmt_hours(r['bonus_hours']) }}</b><span class="muted">{{ r['bonus_comment'] or '-' }}</span></div><div class="kpi">Abzüge<b>{{ fmt_hours(r['deduction_hours']) }}</b><span class="muted">{{ r['deduction_comment'] or '-' }}</span></div><div class="kpi">Differenz<b class="{{ signed_class(r['difference_hours']) }}">{{ fmt_signed(r['difference_hours']) }}</b></div><div class="kpi">Alter Stand<b>{{ fmt_signed(r['previous_balance']) }}</b></div><div class="kpi">Neuer Stand<b class="{{ signed_class(r['new_balance']) }}">{{ fmt_signed(r['new_balance']) }}</b></div></div><h3>Einzelne Zuschüsse / Abzüge</h3>{% if items %}{% for it in items %}<div class="item-row"><span class="{{ 'pos' if it['kind']=='bonus' else 'neg' }}">{{ '+' if it['kind']=='bonus' else '-' }}{{ fmt_hours(it['hours']) }}</span><span>{{ it['note'] }}</span></div>{% endfor %}{% else %}<p class="muted">Keine Positionen vorhanden.</p>{% endif %}{% if group_mode %}<p><a class="btn primary" style="width:auto;margin-top:14px" href="{{ url_for('download_group_pdf', year=year, month=month) }}">Plus/Minus-PDF herunterladen</a></p>{% elif doc %}<p><a class="btn primary" style="width:auto;margin-top:14px" href="{{ url_for('download_pdf', document_id=doc['id']) }}">Plus/Minus-PDF herunterladen</a></p>{% endif %}{% if has_payroll %}<p><a class="btn primary" style="width:auto" href="{{ url_for('driver_payroll_pdf', year=year, month=month) }}">Lohnabrechnung / Sozialversicherung (PDF)</a></p>{% endif %}</div></main></body></html>""", css=BASE_CSS, has_payroll=has_payroll, r=r, doc=doc, items=items, year=year, month=month, months=MONATE, fmt_hours=fmt_hours, fmt_signed=fmt_signed, signed_class=signed_class, group_mode=group_mode, group_name=group_name, row_v_enabled=row_v_enabled, row_get=row_get, fmt_v_display=fmt_v_display)
 
 
 @app.get("/pdf/gruppe/<int:year>/<int:month>")
@@ -8986,11 +8986,10 @@ def _sbpay_document_type(text):
     payslip = bool(re.search(
         r'Abrechnung\s+der\s+Brutto\s*/\s*Netto[-\s]*Bez[uü]ge', text, re.I))
     sv_notice = bool(re.search(r'Meldebescheinigung\s+zur\s+Sozialversicherung', text, re.I))
-    sv_form = bool(re.search(r'Form\s*\.?\s*[-–]?\s*Nr\s*\.?\s*LNMS07', text, re.I))
     # Contradictory markers suggest an unexpected merged/overlaid document.
     if payslip and not sv_notice:
         return 'payslip'
-    if sv_notice and sv_form and not payslip:
+    if sv_notice and not payslip:
         return 'sv_notice'
     return 'unknown'
 
@@ -9088,7 +9087,23 @@ def _sbpay_identity_from_page(page):
         layout = page.extract_text(extraction_mode='layout') or ''
     except (TypeError, ValueError, NotImplementedError):
         layout = ''
-    return _sbpay_identity(raw, layout)
+    name, number = _sbpay_identity(raw, layout)
+    if name and number:
+        return name, number
+    if _sbpay_document_type(raw) != 'sv_notice':
+        return '', ''
+    # Some notices print an unstarred personnel number in the recipient
+    # block. Require a unique explicit number and the same strict address
+    # parser as for payslips. Never guess from a name elsewhere on the page.
+    bodies = (raw, layout)
+    if any(re.search(r'\*\s*Pers\s*\.?\s*[-–]?\s*Nr', body, re.I) for body in bodies):
+        return '', ''
+    field = re.compile(r'\b(?:Pers\s*\.?\s*[-–]?\s*Nr\s*\.?|Personal\s*[-–]?\s*(?:Nr\s*\.?|nummer))\s*:?\s*(\d{1,10})\b', re.I)
+    numbers = {n for body in bodies for n in field.findall(body)}
+    if len(numbers) != 1:
+        return '', ''
+    marked = [field.sub(lambda m: '*Pers.-Nr. '+m.group(1)+'*', body) for body in bodies]
+    return _sbpay_identity(*marked)
 
 
 def _sbpay_schema(conn):
@@ -9378,12 +9393,15 @@ def _sbpay_stage_progress(meta):
     else:
         pct = 0
         info = meta.get('message') or 'PDF-Import nicht abgeschlossen'
+    included = int(meta.get('included_sv_pages') or 0)
+    if included and state in ('reading', 'finalizing', 'committing', 'completed'):
+        info += f' · {included} Sozialversicherungsmeldungsseiten übernommen'
     excluded = int(meta.get('excluded_sv_pages') or 0)
     if excluded and state in ('reading', 'finalizing', 'committing', 'completed'):
         info += f' · {excluded} Sozialversicherungsmeldungsseiten nicht als Lohnzettel übernommen'
     return {'state':state, 'percent':pct, 'info':info,
             'page_count':pages, 'page_done':finished_pages,
-            'excluded_sv_pages':excluded, 'recipient_count':len(groups)}
+            'excluded_sv_pages':excluded, 'included_sv_pages':included, 'recipient_count':len(groups)}
 
 
 def _sbpay_stage_parse(parent, meta):
@@ -9408,32 +9426,25 @@ def _sbpay_stage_parse(parent, meta):
         start = int(meta['next_page'])
         if start < 0 or start > count or len(meta['pages']) != start:
             raise ValueError('Der Import-Zwischenstand ist widersprüchlich.')
+        if any(item is None for item in meta['pages']):
+            raise ValueError('Alter Import-Zwischenstand ohne Sozialversicherungsmeldungen. Bitte die Original-PDF neu hochladen.')
         _sbpay_secure_dir(parent / 'pages')
         for index in range(start, min(start + _SBPAY_IMPORT_CHUNK, count)):
             page = pdf.pages[index]
             text = page.extract_text() or ''
             document_type = _sbpay_document_type(text)
-            if document_type == 'sv_notice':
-                # DATEV can prepend standalone social-insurance notices to a
-                # payslip batch. They are NOT payslips and must NEVER enter any
-                # individual payroll PDF or be uploaded to Shiftbase as salary.
-                # Restrict exclusions to the initial block, so interleaved
-                # unknown material cannot silently change employees' PDFs.
-                if meta['period'] is not None:
-                    raise ValueError(f'Seite {index+1}: Sozialversicherungsmeldung zwischen Lohnabrechnungen. Import gestoppt.')
-                meta['pages'].append(None)  # Preserve ORIGINAL 1-based page positions.
-                meta['excluded_sv_pages'] = int(meta.get('excluded_sv_pages') or 0) + 1
-                meta['next_page'] = index + 1
-                continue
-            if document_type != 'payslip':
+            if document_type not in ('payslip', 'sv_notice'):
                 raise ValueError(f'Seite {index+1}: Unbekannter Dokumenttyp. Keine automatische Zuordnung oder Versendung.')
-            period = _sbpay_period(text)
-            if not period or None in period:
-                raise ValueError(f'Seite {index+1}: Abrechnungsmonat nicht eindeutig.')
-            if meta['period'] is None:
-                meta['period'] = list(period)
-            if list(period) != meta['period']:
-                raise ValueError(f'Seite {index+1}: abweichender Abrechnungsmonat.')
+            # The batch month comes only from genuine payslips, not from
+            # the reporting period or issue date of a social-insurance notice.
+            if document_type == 'payslip':
+                period = _sbpay_period(text)
+                if not period or None in period:
+                    raise ValueError(f'Seite {index+1}: Abrechnungsmonat nicht eindeutig.')
+                if meta['period'] is None:
+                    meta['period'] = list(period)
+                if list(period) != meta['period']:
+                    raise ValueError(f'Seite {index+1}: abweichender Abrechnungsmonat.')
             name, number = _sbpay_identity_from_page(page)
             if not name or not number:
                 raise ValueError(f'Seite {index+1}: Name oder Personalnummer nicht eindeutig.')
@@ -9458,15 +9469,15 @@ def _sbpay_stage_parse(parent, meta):
                 output.write(data)
             os.replace(temp, dest)
             meta['pages'].append([name, number])
+            if document_type == 'sv_notice':
+                meta['included_sv_pages'] = int(meta.get('included_sv_pages') or 0) + 1
             meta['next_page'] = index + 1
         if meta['next_page'] == count:
             from collections import OrderedDict
             if meta['period'] is None:
-                raise ValueError('Keine DATEV-Brutto-/Netto-Lohnabrechnungen gefunden; nur andere Dokumente enthalten.')
+                raise ValueError('Keine DATEV-Brutto-/Netto-Lohnabrechnung gefunden, aus der der Monat ermittelt werden kann. Bitte Sozialversicherungsmeldungen zusammen mit den Monatsabrechnungen hochladen.')
             people = OrderedDict()
             for index, item in enumerate(meta['pages'], 1):
-                if item is None:
-                    continue  # Excluded SV notice; original numbering stays intact.
                 name, number = item
                 entry = people.get(number)
                 if entry:
@@ -9506,7 +9517,7 @@ def _sbpay_stage_finalize(parent, meta):
             data = buffer.getvalue()
         if len(data) > 5 * 1024 * 1024:
             raise ValueError(f'Seite {numbers[0]}: vollständige Mitarbeiter-PDF größer als 5 MB.')
-        # Double-check *every* page in a multi-page payslip before release.
+        # Double-check *every* page in a multi-page recipient PDF before release.
         if len(numbers) > 1:
             proof = PdfReader(io.BytesIO(data), strict=True)
             if len(proof.pages) != len(numbers):
@@ -9603,6 +9614,7 @@ def _sbpay_stage_complete(parent, meta, batch_id):
     safe = {'state':'completed','batch_id':batch_id,'page_count':total,
             'next_page':total,'groups':[None]*count,'next_group':count,
             'excluded_sv_pages':int(meta.get('excluded_sv_pages') or 0),
+            'included_sv_pages':int(meta.get('included_sv_pages') or 0),
             'created_at':meta.get('created_at')}
     _sbpay_stage_store(parent, safe)
     return safe
@@ -9641,7 +9653,7 @@ def admin_shiftbase_payroll():
                 os.chmod(source,0o600)
                 stream.write(content)
             data = {'state':'reading','source_sha256':digest,'created_at':now_iso(),
-                    'page_count':0,'next_page':0,'period':None,'pages':[],'excluded_sv_pages':0,
+                    'page_count':0,'next_page':0,'period':None,'pages':[],'excluded_sv_pages':0,'included_sv_pages':0,
                     'groups':[],'next_group':0,'completed_groups':[]}
             _sbpay_stage_store(parent,data)
             return redirect(url_for('admin_shiftbase_payroll_import_view',job_id=job_id))
@@ -9656,8 +9668,8 @@ def admin_shiftbase_payroll():
                                'ORDER BY created_at DESC LIMIT 15').fetchall()
     token = str(_sbpay_escape(_sb_csrf_token()))
     h = ['<div class="card" style="max-width:1150px"><h2>Lohnabrechnungen im Fahrerportal veröffentlichen</h2>',
-         '<p>DATEV-Gesamt-PDF auswählen. Die Cloud trennt die Lohnabrechnungen nach Mitarbeitern und erkennt vorangestellte Sozialversicherungsmeldungen. Anschließend die Empfänger kontrollieren und mit einem Klick veröffentlichen.</p>',
-         '<p class="muted">Die Fahrer sehen nur ihre eigene Lohnabrechnung im jeweiligen Monat neben der Plus/Minus-PDF. Der externe Shiftbase-Lohnzettelversand ist deaktiviert. Beim Import wird noch nichts veröffentlicht.</p><p class="muted" style="font-size:13px">Veröffentlichte Lohnabrechnungen liegen in der Cloud-Datenbank. Für die Sicherung bitte ein Datenbank-Backup verwenden; der bisherige JSON-Export enthält diese vertraulichen PDFs nicht.</p>',
+         '<p>DATEV-Gesamt-PDF auswählen. Die Cloud trennt Lohnabrechnungen und Meldebescheinigungen zur Sozialversicherung nach Mitarbeitern, unabhängig von der Seitenreihenfolge. Anschließend die Empfänger kontrollieren und mit einem Klick veröffentlichen.</p>',
+         '<p class="muted">Die Fahrer sehen nur ihre eigenen Dokumente (Lohnabrechnung und ggf. Sozialversicherungsmeldungen) im jeweiligen Abrechnungsmonat neben der Plus/Minus-PDF. Der externe Shiftbase-Lohnzettelversand ist deaktiviert. Beim Import wird noch nichts veröffentlicht.</p><p class="muted" style="font-size:13px">Veröffentlichte Lohnabrechnungen liegen in der Cloud-Datenbank. Für die Sicherung bitte ein Datenbank-Backup verwenden; der bisherige JSON-Export enthält diese vertraulichen PDFs nicht.</p>',
          '<form method="post" enctype="multipart/form-data" class="actions" style="align-items:end">',
          '<input type="hidden" name="csrf_token" value="'+token+'">',
          '<label style="max-width:550px">DATEV-Lohnabrechnung (PDF)<input type="file" name="payroll_pdf" accept="application/pdf,.pdf" required></label>',
@@ -10707,7 +10719,7 @@ def admin_shiftbase_payroll_pdf(batch_id, page_no):
             abort(409, 'Die Anzahl der Mitarbeiterseiten ist nicht korrekt.')
         for page in reader.pages:
             actual_name,actual_number=_sbpay_identity_from_page(page)
-            if actual_name!=row['employee_name'] or actual_number!=row['personal_no']:
+            if _sbpay_norm(actual_name)!=_sbpay_norm(row['employee_name']) or actual_number!=row['personal_no']:
                 abort(409, 'Eine Mitarbeiterseite enthält einen abweichenden Empfänger.')
     except (OSError, ValueError) as exc:
         abort(409, 'Die Einzelseite kann nicht sicher verifiziert werden.')
@@ -10886,6 +10898,8 @@ def _sbpay_verified_pdf(conn, batch_id, page_no):
     if pdf.is_encrypted or len(pdf.pages) != int(row['file_pages']):
         raise ShiftbaseIntegrationError('Die PDF-Seiten stimmen nicht mit der Freigabe ueberein.')
     for page in pdf.pages:
+        if _sbpay_document_type(page.extract_text() or '') != 'payslip':
+            raise ShiftbaseIntegrationError('Nur Lohnabrechnungen sind fuer den externen Versand erlaubt.')
         name, personal_no = _sbpay_identity_from_page(page)
         if (name != row['employee_name'] or personal_no != row['personal_no']):
             raise ShiftbaseIntegrationError('Die PDF enthaelt eine andere Mitarbeiter-Identitaet.')
@@ -13933,8 +13947,10 @@ def _portal_payroll_verified_content(batch, row):
     for page in reader.pages:
         text=page.extract_text() or ''
         name,num=_sbpay_identity_from_page(page)
-        if (name!=row['employee_name'] or num!=row['personal_no'] or _sbpay_document_type(text)!='payslip'
-                or _sbpay_period(text)!=(int(batch['year']),int(batch['month']))):
+        kind = _sbpay_document_type(text)
+        if (_sbpay_norm(name)!=_sbpay_norm(row['employee_name']) or not name or num!=row['personal_no']
+                or kind not in ('payslip', 'sv_notice')
+                or (kind == 'payslip' and _sbpay_period(text)!=(int(batch['year']),int(batch['month'])))):
             raise ValueError('PDF-Empfänger oder Abrechnungsmonat stimmt nicht')
     return content
 
@@ -13950,8 +13966,8 @@ def _portal_payroll_batch_page(batch_id):
     <h2>Lohnabrechnungen – {{months[batch['month']]}} {{batch['year']}}</h2>
     <p>Die PDFs werden direkt im persönlichen Fahrerportal veröffentlicht. Kein Shiftbase-Login, kein externer Upload.</p>
     <div class="grid grid-4"><div class="kpi">Originalseiten<b>{{batch['page_count']}}</b></div><div class="kpi">Einzel-PDFs<b>{{rows|length}}</b></div><div class="kpi">Bereit<b id="pp-ready">{{ready}}</b></div><div class="kpi">Im Portal / gesperrt<b><span id="pp-sent">{{sent}}</span> / <span id="pp-blocked">{{blocked}}</span></b></div></div>
-    {% if excluded %}<p class="flash ok">{{excluded}} vorangestellte Sozialversicherungsmeldungsseiten ausgeschlossen.</p>{% endif %}
-    <p class="muted">Nur eindeutige Cloud-Fahrer werden ausgewählt. Bereits an Shiftbase gesendete Abrechnungen können hier zusätzlich im Fahrerportal veröffentlicht werden. Bestehende Portal-Abrechnungen werden nicht überschrieben.</p>
+    {% if excluded %}<p class="flash ok">{{excluded}} Seiten aus einem früheren Import wurden nicht übernommen.</p>{% endif %}
+    <p class="muted">Nur eindeutige Cloud-Fahrer werden ausgewählt. Sozialversicherungsmeldungen werden mit den zugehörigen Lohnabrechnungen in einer gemeinsamen Mitarbeiter-PDF veröffentlicht. Bestehende Portal-Abrechnungen werden nicht überschrieben.</p>
     <div class="actions"><button id="pp-all" type="button">Alle bereiten markieren</button><button id="pp-none" type="button">Auswahl aufheben</button><button class="primary" id="pp-send" type="button">Ausgewählte PDFs senden ({{ready}})</button></div>
     <p id="pp-status" role="status" aria-live="polite">Noch kein interner Versand gestartet.</p><progress id="pp-progress" max="1" value="0" style="width:100%;height:14px"></progress><div id="pp-errors" style="white-space:pre-line;color:#b42318"></div>
     <label style="margin-top:16px">Mitarbeiter suchen<input id="pp-search" placeholder="Name oder Personalnummer"></label>
@@ -14076,7 +14092,7 @@ def driver_payroll_pdf(year,month):
 
 
 def _portal_payroll_only_month(year,month):
-    return _sbpay_no_cache(make_response(render_template_string('''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Monatsdetails</title><style>{{css}}</style></head><body><main class="main"><div class="top"><div><div class="title">{{months[month]}} {{year}}</div><div class="subtitle">{{session['driver_name']}}</div></div><div class="actions"><a class="btn small" href="{{url_for('driver_months_for_year',year=year)}}">Zurück</a><a class="btn small" href="{{url_for('driver_logout')}}">Logout</a></div></div><div class="card"><h3>Meine Dokumente</h3><a class="btn primary" style="width:auto" href="{{url_for('driver_payroll_pdf',year=year,month=month)}}">Lohnabrechnung PDF herunterladen</a><p class="muted">Die Plus/Minus-Monatsübersicht ist noch nicht freigegeben oder nicht vorhanden.</p></div></main></body></html>''',css=BASE_CSS,year=year,month=month,months=MONATE)))
+    return _sbpay_no_cache(make_response(render_template_string('''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Monatsdetails</title><style>{{css}}</style></head><body><main class="main"><div class="top"><div><div class="title">{{months[month]}} {{year}}</div><div class="subtitle">{{session['driver_name']}}</div></div><div class="actions"><a class="btn small" href="{{url_for('driver_months_for_year',year=year)}}">Zurück</a><a class="btn small" href="{{url_for('driver_logout')}}">Logout</a></div></div><div class="card"><h3>Meine Dokumente</h3><a class="btn primary" style="width:auto" href="{{url_for('driver_payroll_pdf',year=year,month=month)}}">Lohnabrechnung / Sozialversicherung (PDF)</a><p class="muted">Die Plus/Minus-Monatsübersicht ist noch nicht freigegeben oder nicht vorhanden.</p></div></main></body></html>''',css=BASE_CSS,year=year,month=month,months=MONATE)))
 
 @app.after_request
 def _portal_payroll_private_pages(response):
