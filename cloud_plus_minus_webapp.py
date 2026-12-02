@@ -8976,21 +8976,27 @@ def _sbpay_period(text):
 
 
 def _sbpay_document_type(text):
-    """Strictly distinguish DATEV payslips from preceding DEUEV notices.
+    """Classify supported DATEV documents and explicitly excluded forms.
 
-    Only the two explicitly understood document types are accepted. Unknown
-    documents must never be quietly discarded or attached to a payroll PDF.
-    This categorization does not use dates or the uploaded filename.
+    Only payslips and social-insurance notices may enter a recipient PDF.
+    Known unrelated forms are skipped; unrecognized or contradictory
+    documents still stop the import rather than being silently published.
     """
     text = str(text or '')
     payslip = bool(re.search(
         r'Abrechnung\s+der\s+Brutto\s*/\s*Netto[-\s]*Bez[uü]ge', text, re.I))
     sv_notice = bool(re.search(r'Meldebescheinigung\s+zur\s+Sozialversicherung', text, re.I))
+    # DATEV: LN4729 (Lohnsteuerbescheinigung), LNMB06 (Arbeitsbescheinigung),
+    # LNMK04 (DÜ-Protokoll Entgeltersatzleistung). These are not requested.
+    excluded = bool(re.search(
+        r'Form\s*\.?\s*[-–]?\s*Nr\s*\.?\s*(?:LN4729|LNMB06|LNMK04)\b', text, re.I))
     # Contradictory markers suggest an unexpected merged/overlaid document.
-    if payslip and not sv_notice:
+    if payslip and not sv_notice and not excluded:
         return 'payslip'
-    if sv_notice and not payslip:
+    if sv_notice and not payslip and not excluded:
         return 'sv_notice'
+    if excluded and not payslip and not sv_notice:
+        return 'excluded'
     return 'unknown'
 
 
@@ -9397,11 +9403,15 @@ def _sbpay_stage_progress(meta):
     if included and state in ('reading', 'finalizing', 'committing', 'completed'):
         info += f' · {included} Sozialversicherungsmeldungsseiten übernommen'
     excluded = int(meta.get('excluded_sv_pages') or 0)
+    excluded_other = int(meta.get('excluded_other_pages') or 0)
     if excluded and state in ('reading', 'finalizing', 'committing', 'completed'):
-        info += f' · {excluded} Sozialversicherungsmeldungsseiten nicht als Lohnzettel übernommen'
+        info += f' · {excluded} Sozialversicherungsmeldungsseiten aus altem Import ausgeschlossen'
+    if excluded_other and state in ('reading', 'finalizing', 'committing', 'completed'):
+        info += f' · {excluded_other} nicht relevante Seiten übersprungen'
     return {'state':state, 'percent':pct, 'info':info,
             'page_count':pages, 'page_done':finished_pages,
-            'excluded_sv_pages':excluded, 'included_sv_pages':included, 'recipient_count':len(groups)}
+            'excluded_sv_pages':excluded, 'included_sv_pages':included,
+            'excluded_other_pages':excluded_other, 'recipient_count':len(groups)}
 
 
 def _sbpay_stage_parse(parent, meta):
@@ -9433,6 +9443,12 @@ def _sbpay_stage_parse(parent, meta):
             page = pdf.pages[index]
             text = page.extract_text() or ''
             document_type = _sbpay_document_type(text)
+            if document_type == 'excluded':
+                # Preserve source page numbering; do not write an individual PDF.
+                meta['pages'].append('excluded')
+                meta['excluded_other_pages'] = int(meta.get('excluded_other_pages') or 0) + 1
+                meta['next_page'] = index + 1
+                continue
             if document_type not in ('payslip', 'sv_notice'):
                 raise ValueError(f'Seite {index+1}: Unbekannter Dokumenttyp. Keine automatische Zuordnung oder Versendung.')
             # The batch month comes only from genuine payslips, not from
@@ -9478,6 +9494,8 @@ def _sbpay_stage_parse(parent, meta):
                 raise ValueError('Keine DATEV-Brutto-/Netto-Lohnabrechnung gefunden, aus der der Monat ermittelt werden kann. Bitte Sozialversicherungsmeldungen zusammen mit den Monatsabrechnungen hochladen.')
             people = OrderedDict()
             for index, item in enumerate(meta['pages'], 1):
+                if item == 'excluded':
+                    continue
                 name, number = item
                 entry = people.get(number)
                 if entry:
@@ -9615,6 +9633,7 @@ def _sbpay_stage_complete(parent, meta, batch_id):
             'next_page':total,'groups':[None]*count,'next_group':count,
             'excluded_sv_pages':int(meta.get('excluded_sv_pages') or 0),
             'included_sv_pages':int(meta.get('included_sv_pages') or 0),
+            'excluded_other_pages':int(meta.get('excluded_other_pages') or 0),
             'created_at':meta.get('created_at')}
     _sbpay_stage_store(parent, safe)
     return safe
@@ -9653,7 +9672,7 @@ def admin_shiftbase_payroll():
                 os.chmod(source,0o600)
                 stream.write(content)
             data = {'state':'reading','source_sha256':digest,'created_at':now_iso(),
-                    'page_count':0,'next_page':0,'period':None,'pages':[],'excluded_sv_pages':0,'included_sv_pages':0,
+                    'page_count':0,'next_page':0,'period':None,'pages':[],'excluded_sv_pages':0,'included_sv_pages':0,'excluded_other_pages':0,
                     'groups':[],'next_group':0,'completed_groups':[]}
             _sbpay_stage_store(parent,data)
             return redirect(url_for('admin_shiftbase_payroll_import_view',job_id=job_id))
@@ -9668,7 +9687,7 @@ def admin_shiftbase_payroll():
                                'ORDER BY created_at DESC LIMIT 15').fetchall()
     token = str(_sbpay_escape(_sb_csrf_token()))
     h = ['<div class="card" style="max-width:1150px"><h2>Lohnabrechnungen im Fahrerportal veröffentlichen</h2>',
-         '<p>DATEV-Gesamt-PDF auswählen. Die Cloud trennt Lohnabrechnungen und Meldebescheinigungen zur Sozialversicherung nach Mitarbeitern, unabhängig von der Seitenreihenfolge. Anschließend die Empfänger kontrollieren und mit einem Klick veröffentlichen.</p>',
+         '<p>DATEV-Gesamt-PDF auswählen. Die Cloud trennt Lohnabrechnungen und Meldebescheinigungen zur Sozialversicherung nach Mitarbeitern, unabhängig von der Seitenreihenfolge. Erkannte andere DATEV-Formulare (Lohnsteuerbescheinigung, Arbeitsbescheinigung, DÜ-Protokoll Entgeltersatzleistung) werden übersprungen. Anschließend die Empfänger kontrollieren und mit einem Klick veröffentlichen.</p>',
          '<p class="muted">Die Fahrer sehen nur ihre eigenen Dokumente (Lohnabrechnung und ggf. Sozialversicherungsmeldungen) im jeweiligen Abrechnungsmonat neben der Plus/Minus-PDF. Der externe Shiftbase-Lohnzettelversand ist deaktiviert. Beim Import wird noch nichts veröffentlicht.</p><p class="muted" style="font-size:13px">Veröffentlichte Lohnabrechnungen liegen in der Cloud-Datenbank. Für die Sicherung bitte ein Datenbank-Backup verwenden; der bisherige JSON-Export enthält diese vertraulichen PDFs nicht.</p>',
          '<form method="post" enctype="multipart/form-data" class="actions" style="align-items:end">',
          '<input type="hidden" name="csrf_token" value="'+token+'">',
@@ -13966,7 +13985,7 @@ def _portal_payroll_batch_page(batch_id):
     <h2>Lohnabrechnungen – {{months[batch['month']]}} {{batch['year']}}</h2>
     <p>Die PDFs werden direkt im persönlichen Fahrerportal veröffentlicht. Kein Shiftbase-Login, kein externer Upload.</p>
     <div class="grid grid-4"><div class="kpi">Originalseiten<b>{{batch['page_count']}}</b></div><div class="kpi">Einzel-PDFs<b>{{rows|length}}</b></div><div class="kpi">Bereit<b id="pp-ready">{{ready}}</b></div><div class="kpi">Im Portal / gesperrt<b><span id="pp-sent">{{sent}}</span> / <span id="pp-blocked">{{blocked}}</span></b></div></div>
-    {% if excluded %}<p class="flash ok">{{excluded}} Seiten aus einem früheren Import wurden nicht übernommen.</p>{% endif %}
+    {% if excluded %}<p class="flash ok">{{excluded}} nicht übernommene Seiten (z. B. Lohnsteuerbescheinigungen, sonstige DATEV-Formulare oder Ausschlüsse aus früheren Importen).</p>{% endif %}
     <p class="muted">Nur eindeutige Cloud-Fahrer werden ausgewählt. Sozialversicherungsmeldungen werden mit den zugehörigen Lohnabrechnungen in einer gemeinsamen Mitarbeiter-PDF veröffentlicht. Bestehende Portal-Abrechnungen werden nicht überschrieben.</p>
     <div class="actions"><button id="pp-all" type="button">Alle bereiten markieren</button><button id="pp-none" type="button">Auswahl aufheben</button><button class="primary" id="pp-send" type="button">Ausgewählte PDFs senden ({{ready}})</button></div>
     <p id="pp-status" role="status" aria-live="polite">Noch kein interner Versand gestartet.</p><progress id="pp-progress" max="1" value="0" style="width:100%;height:14px"></progress><div id="pp-errors" style="white-space:pre-line;color:#b42318"></div>
