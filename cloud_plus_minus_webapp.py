@@ -4300,12 +4300,67 @@ def _sb_payroll_daily_dates(entry, sub, fr, to):
     return None
 
 
+def _sb_payroll_sick_visible_dates(entry, sub, fr, to):
+    """For a hidden-zero-hours sickness use actual daily hours, not daypart."""
+    def duration(value):
+        number = _sb_number(value)
+        if number is not None:
+            return number if number >= 0 else None
+        match = re.fullmatch(r'(\d+):([0-5]\d)(?::([0-5]\d))?', str(value or ''))
+        if match:
+            return Decimal(match[1]) + Decimal(match[2])/60 + Decimal(match[3] or 0)/3600
+        return None
+
+    for obj in (sub, entry):
+        for field in ('AbsenteeDay', 'AbsenteeDays', 'AbsenceDays', 'daily_hours', 'daily_breakdown'):
+            rows = _sb_get(obj, field)
+            if isinstance(rows, dict):
+                if rows and all(_sb_day(k) == k for k in rows):
+                    rows = [dict(v, date=k) if isinstance(v, dict) else {'date':k,'hours':v} for k,v in rows.items()]
+                else:
+                    rows = _sb_value(rows,'data','items','days')
+            if not isinstance(rows,list) or not rows:
+                continue
+            by_date = {}
+            valid = True
+            for row in rows:
+                inner = _sb_get(row,'AbsenteeDay')
+                if isinstance(inner,dict):
+                    row = inner
+                day = _sb_day(_sb_value(row,'date','day','start_date','startdate'))
+                hours = duration(_sb_value(row,'hours','total_hours','absence_hours','hours_per_day','total'))
+                if not day or not fr <= day <= to or hours is None:
+                    valid = False
+                    break
+                if day in by_date and by_date[day] != hours:
+                    valid = False
+                    break
+                by_date[day] = hours
+            if valid and by_date:
+                # A nonempty approved sickness with no visible days is
+                # ambiguous: preserve the last verified value rather than
+                # turning the entire sickness into an empty calendar.
+                selected = {day for day,hours in by_date.items() if hours > 0}
+                if not selected:
+                    continue
+                span = (shiftbase_date.fromisoformat(to)-shiftbase_date.fromisoformat(fr)).days+1
+                if len(by_date) != span:
+                    # Missing daily rows are safe only if their absence is
+                    # consistent with the total hours of the source record.
+                    source_total = duration(_sb_value(sub,'hours','total_hours','absence_hours'))
+                    if source_total is None or sum(by_date.values()) != source_total:
+                        continue
+                return selected
+    return None
+
+
 def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None):
     from collections import defaultdict, Counter
     start, end = _sb_month_window(year, month)
     sick = defaultdict(set)
     vacation = defaultdict(list)
     details = {}
+    sick_diagnostics = defaultdict(list)
     uncertain = set()
     seen = set()
     diag = Counter()
@@ -4370,11 +4425,32 @@ def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None
             if hide is None:
                 hide = _sb_value(entry, 'hide_days_without_hours', 'hide_days_without_value')
             if str(hide).strip().lower() in {'1','true','yes'}:
-                if selected is None:
+                visible = _sb_payroll_sick_visible_dates(entry,sub,fr,to)
+                if visible is None:
                     uncertain.add((uid,kind))
                     diag['Kranktage nicht eindeutig'] += 1
+                    raw_days = _sb_value(sub,'AbsenteeDay','AbsenteeDays','AbsenceDays')
+                    if raw_days is None:
+                        raw_days = _sb_value(entry,'AbsenteeDay','AbsenteeDays','AbsenceDays')
+                    if isinstance(raw_days,dict):
+                        raw_days = _sb_value(raw_days,'data','items','days') or raw_days
+                    evidence = []
+                    if isinstance(raw_days,list):
+                        for item in raw_days[:31]:
+                            inner = _sb_get(item,'AbsenteeDay')
+                            item = inner if isinstance(inner,dict) else item
+                            d = _sb_day(_sb_value(item,'date','day','startdate'))
+                            if not d:
+                                continue
+                            parts = []
+                            for field in ('hours','total','days','daypart'):
+                                value = _sb_get(item,field)
+                                if isinstance(value,(int,float,str)) and re.fullmatch(r'\d{1,8}(?:[.,:]\d{1,8}){0,2}',str(value)):
+                                    parts.append(f'{field}={value}')
+                            evidence.append(f'{d[8:10]}.{d[5:7]}. '+('/'.join(parts) or 'ohne Stundenwert'))
+                    sick_diagnostics[uid].append(f'Quelle {fr[8:10]}.{fr[5:7]}.–{to[8:10]}.{to[5:7]}.: '+('; '.join(evidence) or 'Tagesstunden nicht lesbar'))
                     continue
-                days = {shiftbase_date.fromisoformat(d).day for d in selected}
+                days = {shiftbase_date.fromisoformat(d).day for d in visible if start <= d <= end}
             else:
                 days = {(first+shiftbase_timedelta(days=i)).day for i in range((last-first).days+1)}
             sick[uid].update(days)
@@ -4416,6 +4492,10 @@ def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None
         values[uid] = {'sick_days':', '.join(str(a) if a==b else f'{a}-{b}' for a,b in ranges),
                        'vacation_days':str(sum(x[2] for x in v)) if v else ''}
         details[uid] = _sb_payroll_absence_display(year, month, ranges, v, uncertain, uid)
+        if sick_diagnostics[uid]:
+            for block in details[uid]:
+                if block['kind'] == 'sick':
+                    block['warning'] += ' ' + ' | '.join(sick_diagnostics[uid])
     return values, uncertain, details, diag, fields
 
 
