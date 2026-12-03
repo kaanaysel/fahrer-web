@@ -2807,6 +2807,18 @@ def admin_months():
     </div>
     <div class="card combined-card"><h2>Stunden für Lohnabrechnung – {{ months[month] }} {{ year }}</h2>
       <p class="muted">Lohnabrechnung und Plus/Minus sind jetzt vollständig in einer Tabelle. Diff wird automatisch berechnet; Alt und Neu können bei Einzel-Fahrern weiterhin manuell korrigiert werden.</p>
+      <style>
+      .sb-absence-details{margin-top:6px;font-size:10px;line-height:1.35;color:#344054}
+      .sb-absence-details summary{cursor:pointer;font-weight:600;color:#475569;padding:3px 0;overflow-wrap:normal}
+      .sb-absence-list{display:flex;flex-direction:column;gap:5px;margin-top:4px}
+      .sb-absence-block{border:1px solid #d5dce7;border-left:3px solid #94a3b8;border-radius:6px;padding:5px 6px;background:#fff;overflow-wrap:normal}
+      .sb-absence-sick{border-left-color:#dc2626;background:#fff1f2;color:#991b1b}
+      .sb-absence-vacation{border-left-color:#ca8a04;background:#fffbeb;color:#854d0e}
+      .sb-absence-heading{display:flex;align-items:baseline;justify-content:space-between;gap:4px;flex-wrap:wrap}
+      .sb-absence-heading span{font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums}
+      .sb-absence-period{font-variant-numeric:tabular-nums;margin-top:3px;white-space:normal}
+      .sb-absence-warning{font-size:.92em;margin-top:4px;color:#92400e;overflow-wrap:anywhere}
+      </style>
       {% if absence_sync %}<p class="muted" role="status"><b>Shiftbase:</b> {{ absence_sync }}</p>{% endif %}
       {% if absence_options_missing %}<details class="card" open style="margin:8px 0;padding:12px">
         <summary><b>Neue, noch unbekannte Shiftbase-Abwesenheitsarten zuordnen</b></summary>
@@ -2863,7 +2875,7 @@ def admin_months():
         {% else %}
         <td class="admin-info" data-label="Allgemeine Infos"><textarea class="{{ 'carried' if r and r['admin_info_carried'] else '' }}" form="save-{{ d['form_id'] }}" name="admin_info" placeholder="Interne Infos, nur für Admin sichtbar">{{ r['admin_info'] if r else '' }}</textarea><input type="hidden" form="all-months-form" name="row_driver_id_{{ d['form_id'] }}" value="{{ d['id'] }}"><input type="hidden" form="all-months-form" name="admin_info_{{ d['form_id'] }}" value="{{ r['admin_info'] if r else '' }}" class="all-copy-admin-{{ d['form_id'] }}"><input type="hidden" form="all-months-form" name="worked_hours_{{ d['form_id'] }}" value="{{ r['worked_hours'] if r else '' }}" class="all-copy-worked-{{ d['form_id'] }}">{% if r and r['admin_info_carried'] and (r['admin_info'] or '').strip() %}<div class="download-note">aus Vormonat übernommen</div>{% endif %}</td>
         <td data-label="Allgemeine Infos für Lohnbüro"><textarea form="save-{{ d['form_id'] }}" name="payroll_office_info" placeholder="Text für Lohnbüro-PDF">{{ row_get(r, 'payroll_office_info', '') if r else '' }}</textarea><input type="hidden" form="all-months-form" name="payroll_office_info_{{ d['form_id'] }}" value="{{ row_get(r, 'payroll_office_info', '') if r else '' }}" class="all-copy-payroll-office-{{ d['form_id'] }}"></td>
-        <td data-label="Fahrer"><b class="driver-name {{ employment_class(row_get(d, 'employment_type', '')) }}">{{ d['name'] }}</b>{% if absence_details.get(d['id']) %}<details style="margin-top:4px;font-size:10px"><summary>Shiftbase-Abwesenheiten</summary>{% for a in absence_details[d['id']] %}<div>{{ a }}</div>{% endfor %}</details>{% endif %}</td>
+        <td data-label="Fahrer"><b class="driver-name {{ employment_class(row_get(d, 'employment_type', '')) }}">{{ d['name'] }}</b>{% if absence_details.get(d['id']) %}<details class="sb-absence-details"><summary>Abwesenheiten</summary><div class="sb-absence-list">{% for a in absence_details[d['id']] %}<div class="sb-absence-block sb-absence-{{ a.kind }}"><div class="sb-absence-heading"><b>{{ a.label }}</b>{% if a.total is not none %}<span>{{ a.total }} {{ 'Tag' if a.total == 1 else 'Tage' }}</span>{% endif %}</div>{% for period in a.periods %}<div class="sb-absence-period">{{ period }}</div>{% endfor %}{% if a.warning %}<div class="sb-absence-warning">{{ a.warning }}</div>{% endif %}</div>{% endfor %}</div></details>{% endif %}</td>
         <td data-label="geleistete Stunden"><form method="post" enctype="multipart/form-data" id="save-{{ d['form_id'] }}"><input type="hidden" name="driver_id" value="{{ d['id'] }}"><input type="hidden" name="year" value="{{ year }}"><input type="hidden" name="month" value="{{ month }}"><input name="worked_hours" value="{{ r['worked_hours'] if r else '' }}"></form></td>
         <td data-label="Abrechnung"><input form="save-{{ d['form_id'] }}" name="payroll_hours" value="{{ r['payroll_hours'] if r else '' }}"><input type="hidden" form="all-months-form" name="payroll_hours_{{ d['form_id'] }}" value="{{ r['payroll_hours'] if r else '' }}" class="all-copy-payroll-{{ d['form_id'] }}"></td>
         {% set v_enabled = row_v_enabled(r) %}
@@ -4312,7 +4324,7 @@ def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None
     start, end = _sb_month_window(year, month)
     sick = defaultdict(set)
     vacation = defaultdict(list)
-    details = defaultdict(set)
+    details = {}
     uncertain = set()
     seen = set()
     diag = Counter()
@@ -4388,7 +4400,6 @@ def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None
             else:
                 uncertain.add((uid,kind))
                 diag['Urlaubstage nicht eindeutig'] += 1
-                details[uid].add(f'Urlaub {first:%d.%m.}–{last:%d.%m.}: Tageszahl unklar')
                 continue
             key = (uid,fr,to,amount,tuple(sorted(selected)) if selected is not None else None)
             if key in seen:
@@ -4396,7 +4407,6 @@ def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None
             seen.add(key)
             vacation[uid].append((first,last,amount))
             diag['Urlaub erkannt'] += 1
-        details[uid].add(f'{label}: {first:%d.%m.}–{last:%d.%m.}')
     values = {}
     for uid in verified_ids:
         ranges = []
@@ -4410,7 +4420,49 @@ def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None
             uncertain.add((uid,'vacation_days'))
         values[uid] = {'sick_days':', '.join(str(a) if a==b else f'{a}-{b}' for a,b in ranges),
                        'vacation_days':str(sum(x[2] for x in v)) if v else ''}
+        details[uid] = _sb_payroll_absence_display(year, month, ranges, v, uncertain, uid)
     return values, uncertain, details, diag, fields
+
+
+def _sb_payroll_absence_display(year, month, sick_ranges, vacation_ranges, uncertain, uid):
+    """Presentation only: merge adjacent intervals, preserve source day counts."""
+    def fmt_period(first, last):
+        return f'{first:%d.%m.}' if first == last else f'{first:%d.%m.} – {last:%d.%m.}'
+
+    result = []
+    sick_uncertain = (uid, 'sick_days') in uncertain
+    if sick_ranges or sick_uncertain:
+        result.append({
+            'kind':'sick', 'label':'Krank',
+            'total':None if sick_uncertain else sum(b-a+1 for a,b in sick_ranges),
+            'periods':[fmt_period(shiftbase_date(year,month,a),shiftbase_date(year,month,b)) for a,b in sick_ranges],
+            'warning':'Import nicht eindeutig – bitte prüfen.' if sick_uncertain else '',
+        })
+
+    vacation_uncertain = (uid, 'vacation_days') in uncertain
+    if vacation_ranges or vacation_uncertain:
+        merged = []
+        for first,last,amount in vacation_ranges:
+            # Merge only adjacent non-overlapping intervals; a source day
+            # count can be smaller than its calendar interval.
+            if merged and first == merged[-1][1] + shiftbase_timedelta(days=1):
+                prev_first,_,prev_amount = merged[-1]
+                merged[-1] = (prev_first,last,prev_amount+amount)
+            else:
+                merged.append((first,last,amount))
+        periods = []
+        for first,last,amount in merged:
+            period = fmt_period(first,last)
+            if amount != (last-first).days+1:
+                period += f' ({amount} '+('Tag' if amount==1 else 'Tage')+')'
+            periods.append(period)
+        result.append({
+            'kind':'vacation', 'label':'Urlaub',
+            'total':None if vacation_uncertain else sum(x[2] for x in vacation_ranges),
+            'periods':periods,
+            'warning':'Tagesanzahl nicht eindeutig – bitte prüfen.' if vacation_uncertain else '',
+        })
+    return result
 
 
 
@@ -4647,7 +4699,7 @@ def _sb_payroll_import_absences(conn, year, month, drivers):
             + (f' ({fallback_count} über bekannte Konto-IDs)' if fallback_count else '')
             + (' Typenabruf: ' + option_error if missing_types and not live_option_count and option_error else '')
             + (' API-Felder: ' + ', '.join(sorted(fields)[:40]) if diag.get('Status unklar') or diag.get('Datum unklar') else ''),
-            {did: sorted(details.get(uid, set())) for did,uid in verified.items() if details.get(uid)}, missing_types)
+            {did: details[uid] for did,uid in verified.items() if details.get(uid)}, missing_types)
     
 
 def _sb_report(conn,year,month,users,times,absences):
