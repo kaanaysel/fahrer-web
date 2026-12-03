@@ -4178,18 +4178,38 @@ def _sb_fetch_snapshot(year,month):
 
 
 def _sb_payroll_absence_label(entry, sub, options=None):
+    # The tenant's option directory is authoritative for the referenced ID.
+    ids = set()
     labels = set()
     for obj in (entry, sub):
-        for field in ('AbsenteeOption', 'AbsenteeType', 'AbsenceType', 'absence_type', 'absentee_type', 'type_name', 'type', 'absentee_option'):
+        for field in ('absence_type_id', 'absentee_type_id', 'absentee_option_id', 'absence_option_id', 'type_id'):
+            ident = _sb_id(obj, field)
+            if ident:
+                ids.add(ident)
+        for field in ('AbsenteeOption', 'AbsenteeType', 'AbsenceType', 'AbsenceOption', 'absence_type', 'absentee_type', 'absentee_option', 'absence_option', 'type_name'):
             val = _sb_get(obj, field)
             if isinstance(val, dict):
-                val = _sb_value(val, 'name', 'label', 'title')
-            if isinstance(val, str) and val.strip() and not val.strip().isdigit():
+                ident = _sb_id(val, 'id', 'absence_type_id')
+                if ident:
+                    ids.add(ident)
+                val = _sb_value(val, 'name', 'label', 'title', 'description')
+            elif isinstance(val, (str, int)) and str(val).isdigit():
+                ids.add(str(val))
+                val = None
+            if isinstance(val, str) and val.strip():
                 labels.add(val.strip())
-        for field in ('absence_type_id', 'absentee_type_id', 'absentee_option_id', 'absence_option_id', 'absentee_option', 'type_id', 'absence_type', 'absentee_type'):
-            ident = _sb_id(obj, field)
-            if ident in (options or {}):
-                labels.add(options[ident])
+    if len(ids) > 1:
+        return None
+    mapped = (options or {}).get(next(iter(ids), ''))
+    if mapped:
+        return mapped
+    if not labels:
+        for obj in (sub, entry):
+            val = _sb_get(obj, 'type')
+            if isinstance(val, dict):
+                val = _sb_value(val, 'name', 'label', 'title')
+            if isinstance(val, str) and val.strip() and not val.isdigit():
+                labels.add(val.strip())
     if len({_sbpay_norm(x) for x in labels}) == 1:
         return sorted(labels)[0]
     return None
@@ -4204,101 +4224,174 @@ def _sb_payroll_absence_kind(entry, sub, options=None):
     return None
 
 
-def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None):
-    """Return full-day sickness dates and verified whole-day vacation counts.
+def _sb_payroll_absence_sub(entry):
+    for field in ('Absentee', 'Absence'):
+        sub = _sb_get(entry, field)
+        if isinstance(sub, dict):
+            return sub
+    return entry
 
-    A vacation interval is not automatically a number of paid vacation days.
-    Never infer a Mon-Fri schedule for drivers; skip ambiguous/partial data.
-    """
-    from collections import defaultdict
+
+def _sb_payroll_absence_status(entry, sub):
+    raw = _sb_value(sub, 'status', 'approval_status', 'state')
+    if raw is None:
+        raw = _sb_value(entry, 'status', 'approval_status', 'state')
+    if isinstance(raw, dict):
+        raw = _sb_value(raw, 'name', 'label', 'status', 'value')
+    status = _sbpay_norm(raw)
+    if status in {'approved', 'accepted', 'genehmigt', 'bestatigt', 'goedgekeurd'}:
+        return 'approved'
+    if status in {'pending', 'declined', 'rejected', 'cancelled', 'canceled', 'abgelehnt', 'ausstehend', 'storniert', 'afgekeurd', 'in afwachting'}:
+        return 'excluded'
+    # Do not interpret undocumented numeric status codes as approval.
+    if not status and str(_sb_value(sub, 'approved', 'is_approved')).lower() in {'true', '1'}:
+        return 'approved'
+    return 'unknown'
+
+
+def _sb_payroll_daily_dates(entry, sub, fr, to):
+    """Read an explicit per-day breakdown, not a Monday-Friday guess."""
+    for obj in (sub, entry):
+        for field in ('AbsenteeDay', 'AbsenteeDays', 'AbsenceDays', 'absence_days', 'daily_hours', 'days', 'dates', 'daily_breakdown'):
+            rows = _sb_get(obj, field)
+            if isinstance(rows, dict):
+                if not rows or not all(_sb_day(k) == k for k in rows):
+                    continue
+                rows = [dict(v, date=k) if isinstance(v, dict) else {'date':k,'hours':v} for k,v in rows.items()]
+            if not isinstance(rows, list) or not rows:
+                continue
+            result = set()
+            valid = True
+            for row in rows:
+                if isinstance(row, str):
+                    day = _sb_day(row)
+                    amount = None
+                    hours = None
+                elif isinstance(row, dict):
+                    inner = _sb_get(row,'AbsenteeDay')
+                    if isinstance(inner, dict):
+                        row = inner
+                    day = _sb_day(_sb_value(row, 'date', 'day', 'start_date'))
+                    amount = _sb_number(_sb_value(row, 'days', 'daypart', 'day_part', 'amount_of_days'))
+                    hours = _sb_number(_sb_value(row, 'hours', 'total_hours', 'absence_hours'))
+                else:
+                    valid = False
+                    break
+                if not day or not fr <= day <= to or (amount is not None and amount not in (0,1)):
+                    valid = False
+                    break
+                if amount == 0 or (amount is None and hours == 0):
+                    continue
+                result.add(day)
+            if valid:
+                return result
+    return None
+
+
+def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None):
+    from collections import defaultdict, Counter
     start, end = _sb_month_window(year, month)
     sick = defaultdict(set)
     vacation = defaultdict(list)
     details = defaultdict(set)
     uncertain = set()
     seen = set()
+    diag = Counter()
+    fields = set()
     for entry in absences:
-        sub = _sb_get(entry, 'Absentee')
-        if not isinstance(sub, dict):
-            sub = entry
+        sub = _sb_payroll_absence_sub(entry)
+        fields.update(str(k)[:40] for k in sub if re.fullmatch(r'[A-Za-z_][A-Za-z_0-9-]{0,39}', str(k)))
         ids = {x for x in (_sb_id(_sb_get(entry, 'User'), 'id', 'user_id'),
                            _sb_id(sub, 'user_id', 'user', 'employee_id', 'employee'),
                            _sb_id(entry, 'user_id', 'user', 'employee_id')) if x}
-        if len(ids) != 1:
-            uncertain.update((uid, field) for uid in (ids & verified_ids or verified_ids)
-                             for field in ('sick_days', 'vacation_days'))
-            continue
-        uid = next(iter(ids))
-        if uid not in verified_ids:
-            continue
         label = _sb_payroll_absence_label(entry, sub, options)
         kind = _sb_payroll_absence_kind(entry, sub, options)
-        status = _sbpay_norm(_sb_value(sub, 'status', 'approval_status') or _sb_value(entry, 'status', 'approval_status'))
-        if status in {'pending', 'declined', 'rejected', 'cancelled', 'canceled', 'abgelehnt', 'ausstehend', 'storniert', 'afgekeurd', 'in afwachting'}:
-            continue
-        if str(_sb_get(sub, 'deleted') or '').lower() in {'1', 'true', 'yes'}:
-            continue
-        fr = _sb_day(_sb_value(sub, 'start_date', 'min_date', 'start', 'date'))
-        raw_end = _sb_value(sub, 'end_date', 'max_date', 'end')
-        to = _sb_day(raw_end) or (fr if not raw_end and fr and not _sb_value(sub,'open_ended','is_open_ended','only_open_ended') else None)
-        if fr and fr > end or to and to < start:
-            continue
-        approved = status in {'approved', 'accepted', 'genehmigt', 'bestatigt', 'goedgekeurd'}
-        if fr and to and to >= fr:
-            details[uid].add(f'{max(fr,start)[8:10]}.{month:02d}.–{min(to,end)[8:10]}.{month:02d}.: {label or "Typ unbekannt"}' + ('' if approved else ' (Status ungeklärt)'))
         if kind is None:
-            # Other named categories (e.g. frei alt) do not block sick/leave.
-            if not label:
-                uncertain.update((uid, field) for field in ('sick_days', 'vacation_days'))
+            diag['andere Art' if label else 'Typ fehlt'] += 1
+            # Ignore all other categories, including FREI and Kindkrank.
+            # An unknown record must not prevent processing a known record.
             continue
-        if not approved or not fr or not to or to < fr:
-            uncertain.add((uid, kind))
+        if len(ids) != 1 or next(iter(ids)) not in verified_ids:
+            diag['Fahrer nicht zugeordnet'] += 1
             continue
-        key = (uid, kind, fr, to, str(_sb_value(sub, 'days', 'total_days', 'absence_days')), str(_sb_value(sub, 'hours', 'total_hours')))
-        if key in seen:
+        uid = next(iter(ids))
+        status = _sb_payroll_absence_status(entry, sub)
+        if status == 'excluded' or str(_sb_get(sub,'deleted') or '').lower() in {'1','true','yes'}:
+            diag['nicht genehmigt / gelöscht'] += 1
             continue
-        seen.add(key)
-        first = shiftbase_date.fromisoformat(max(start, fr))
-        last = shiftbase_date.fromisoformat(min(end, to))
+        fr = _sb_day(_sb_value(sub, 'start_date', 'date_start', 'date_from', 'min_date', 'start', 'date'))
+        raw_end = _sb_value(sub, 'end_date', 'date_end', 'date_to', 'max_date', 'end')
+        to = _sb_day(raw_end)
+        if not to and not raw_end and fr:
+            open_ended = str(_sb_value(sub,'open_ended','is_open_ended','only_open_ended')).lower() in {'1','true','yes'}
+            if not open_ended:
+                to = fr
+            elif kind == 'sick_days':
+                to = min(end, shiftbase_date.today().isoformat())
+        if (fr and fr > end) or (to and to < start):
+            diag['anderer Monat'] += 1
+            continue
+        if status != 'approved' or not fr or not to or to < fr:
+            uncertain.add((uid,kind))
+            diag['Status unklar' if status != 'approved' else 'Datum unklar'] += 1
+            continue
+        first = shiftbase_date.fromisoformat(max(start,fr))
+        last = shiftbase_date.fromisoformat(min(end,to))
         span = (shiftbase_date.fromisoformat(to)-shiftbase_date.fromisoformat(fr)).days+1
+        day_dates = _sb_payroll_daily_dates(entry, sub, fr, to)
+        if day_dates is not None:
+            selected = {d for d in day_dates if start <= d <= end}
+        else:
+            selected = None
+        total = None
+        for obj in (sub, entry):
+            total = _sb_number(_sb_value(obj, 'days', 'total_days', 'absence_days', 'day_count', 'amount_of_days', 'number_of_days'))
+            if total is not None:
+                break
         if kind == 'sick_days':
-            sick[uid].update((first + shiftbase_timedelta(days=i)).day for i in range((last-first).days+1))
-            continue
-        # The current payroll field stores whole days only. Use explicit
-        # day totals and refuse fractional or unallocatable cross-month totals.
-        total = _sb_number(_sb_value(sub, 'days', 'total_days', 'absence_days', 'day_count'))
-        if total is None:
-            total = _sb_number(_sb_value(entry, 'days', 'total_days', 'absence_days', 'day_count'))
-        if total is None:
-            total = _sb_number(_sb_value(sub, 'amount_of_days', 'number_of_days', 'day_count'))
-        if total is None or total < 0 or total != int(total) or total > span:
-            uncertain.add((uid, kind))
-            continue
-        if total == span:
-            total = (last-first).days+1
-        elif total == 0:
-            continue
-        elif fr < start or to > end:
-            uncertain.add((uid, kind))
-            continue
-        vacation[uid].append((first, last, int(total)))
+            # Sickness calendar is based on the certified interval.
+            days = {(first+shiftbase_timedelta(days=i)).day for i in range((last-first).days+1)}
+            sick[uid].update(days)
+            diag['Krank erkannt'] += 1
+        else:
+            if selected is not None:
+                amount = len(selected)
+            elif total is not None and total == span:
+                amount = (last-first).days+1
+            elif total is not None and total == int(total) and 0 <= total <= span and fr >= start and to <= end:
+                amount = int(total)
+            elif total is None and span == 1:
+                hours = _sb_number(_sb_value(sub,'hours','total_hours'))
+                if hours == 0:
+                    diag['Urlaub ohne Stunden / Tage'] += 1
+                    continue
+                amount = 1
+            else:
+                uncertain.add((uid,kind))
+                diag['Urlaubstage nicht eindeutig'] += 1
+                details[uid].add(f'Urlaub {first:%d.%m.}–{last:%d.%m.}: Tageszahl unklar')
+                continue
+            key = (uid,fr,to,amount,tuple(sorted(selected)) if selected is not None else None)
+            if key in seen:
+                continue
+            seen.add(key)
+            vacation[uid].append((first,last,amount))
+            diag['Urlaub erkannt'] += 1
+        details[uid].add(f'{label}: {first:%d.%m.}–{last:%d.%m.}')
     values = {}
     for uid in verified_ids:
-        days = sorted(sick[uid])
         ranges = []
-        for day in days:
+        for day in sorted(sick[uid]):
             if ranges and day == ranges[-1][1]+1:
                 ranges[-1][1] = day
             else:
-                ranges.append([day, day])
+                ranges.append([day,day])
         v = sorted(vacation[uid])
         if any(v[i][0] <= v[i-1][1] for i in range(1,len(v))):
-            uncertain.add((uid, 'vacation_days'))
-        values[uid] = {
-            'sick_days': ', '.join(str(a) if a == b else f'{a}-{b}' for a,b in ranges),
-            'vacation_days': str(sum(x[2] for x in v)) if v else '',
-        }
-    return values, uncertain, details
+            uncertain.add((uid,'vacation_days'))
+        values[uid] = {'sick_days':', '.join(str(a) if a==b else f'{a}-{b}' for a,b in ranges),
+                       'vacation_days':str(sum(x[2] for x in v)) if v else ''}
+    return values, uncertain, details, diag, fields
 
 
 def _sb_payroll_import_absences(conn, year, month, drivers):
@@ -4311,17 +4404,19 @@ def _sb_payroll_import_absences(conn, year, month, drivers):
     token = _SB_STEP_READ_TIMEOUT.set(5)
     try:
         users = _shiftbase_get_all('users')
-        absences = _shiftbase_get_all('absentees', {'min_date':start,'max_date':end})
+        params = {'min_date':start,'max_date':end}
+        try:
+            absences = _shiftbase_get_all('absentees', dict(params, include='AbsenteeDay,AbsenteeOption,User'))
+        except ShiftbaseIntegrationError:
+            absences = _shiftbase_get_all('absentees', params)
         options = {}
         # Some API responses contain only the absence type ID. Resolve it
         # through the account's own absence-type directory, never by guessed IDs.
         try:
             for item in _shiftbase_get_all('absentee_options'):
-                sub = _sb_get(item, 'AbsenteeOption')
-                if not isinstance(sub, dict):
-                    sub = item
-                ident = _sb_id(sub, 'id', 'absence_type_id')
-                label = _sb_value(sub, 'name', 'label', 'title')
+                sub = next((v for field in ('AbsenteeOption','AbsenceType','AbsenteeType','AbsenceOption') if isinstance((v := _sb_get(item,field)),dict)),item)
+                ident = _sb_id(sub, 'id', 'absence_type_id', 'absentee_option_id')
+                label = _sb_value(sub, 'name', 'label', 'title', 'description')
                 if ident and isinstance(label, str):
                     if ident in options and options[ident] != label:
                         options[ident] = None
@@ -4341,7 +4436,21 @@ def _sb_payroll_import_absences(conn, year, month, drivers):
         name = _sbpay_norm(d['name'])
         if uid and name and (uid,name) in pairs and uid_counts[uid] == 1 and remote_names[name] == 1 and local_names[name] == 1:
             verified[did] = uid
-    values, uncertain, details = _sb_payroll_absence_values(absences, set(verified.values()), year, month, options)
+    # Only unique exact names can supplement missing mappings, and only
+    # when the remote ID is not already reserved for another local driver.
+    reserved = set(mappings.values())
+    for d in drivers:
+        did = int(d['id'])
+        if did in mappings:
+            continue
+        name = _sbpay_norm(d['name'])
+        if not name or local_names[name] != 1 or remote_names[name] != 1:
+            continue
+        found = [uid for uid,key in pairs if key == name and uid_counts[uid] == 1 and uid not in reserved]
+        if len(found) == 1:
+            verified[did] = found[0]
+            reserved.add(found[0])
+    values, uncertain, details, diag, fields = _sb_payroll_absence_values(absences, set(verified.values()), year, month, options)
     conn.execute("""CREATE TABLE IF NOT EXISTS shiftbase_payroll_absence_sync (
         driver_id INTEGER NOT NULL REFERENCES drivers(id) ON DELETE CASCADE,
         year INTEGER NOT NULL, month INTEGER NOT NULL, field TEXT NOT NULL,
@@ -4378,8 +4487,11 @@ def _sb_payroll_import_absences(conn, year, month, drivers):
         audit(conn, 'shiftbase_absence_import', f'{year}-{month}: {changed} Felder')
     return (f'{len(absences)} Abwesenheiten von Shiftbase geladen; {len(verified)} von {len(drivers)} Fahrern eindeutig zugeordnet; {changed} Urlaubs-/Krankheitsfelder aktualisiert.'
             + (f' {protected} manuelle Angaben beibehalten.' if protected else '')
-            + (f' {len(uncertain)} Felder wegen unklarer Abwesenheitsdaten nicht geändert.' if uncertain else ''),
-            {did: sorted(details.get(uid, set())) for did,uid in verified.items()})
+            + (f' {len(uncertain)} Felder wegen unklarer Abwesenheitsdaten nicht geändert.' if uncertain else '')
+            + ' Diagnose: ' + ', '.join(f'{key}: {value}' for key,value in sorted(diag.items()))
+            + f'; {len(options)} Abwesenheitsarten geladen.'
+            + (' API-Felder: ' + ', '.join(sorted(fields)[:40]) if diag.get('Typ fehlt') or diag.get('Status unklar') or diag.get('Datum unklar') else ''),
+            {did: sorted(details.get(uid, set())) for did,uid in verified.items() if details.get(uid)})
     
 
 def _sb_report(conn,year,month,users,times,absences):
