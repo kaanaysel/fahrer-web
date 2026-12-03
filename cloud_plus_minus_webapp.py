@@ -2809,7 +2809,7 @@ def admin_months():
       <p class="muted">Lohnabrechnung und Plus/Minus sind jetzt vollständig in einer Tabelle. Diff wird automatisch berechnet; Alt und Neu können bei Einzel-Fahrern weiterhin manuell korrigiert werden.</p>
       {% if absence_sync %}<p class="muted" role="status"><b>Shiftbase:</b> {{ absence_sync }}</p>{% endif %}
       {% if absence_options_missing %}<details class="card" open style="margin:8px 0;padding:12px">
-        <summary><b>Shiftbase-Abwesenheitsarten einmalig zuordnen</b></summary>
+        <summary><b>Neue, noch unbekannte Shiftbase-Abwesenheitsarten zuordnen</b></summary>
         <p>Shiftbase liefert für diese Einträge nur Typ-IDs. Vergleiche die Beispiele mit dem Dienstplan und wähle nur eindeutig bestätigte Kategorien. Nicht relevante Arten als „Ignorieren“ markieren. Die Zuordnung gilt auch für weitere Monate.</p>
         <form method="post">
           <input type="hidden" name="action" value="shiftbase_absence_types"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="month" value="{{month}}"><input type="hidden" name="csrf_token" value="{{absence_csrf}}">
@@ -4469,6 +4469,17 @@ def _sb_payroll_option_directory():
     return {k:v for k,v in options.items() if k not in conflicts}, error
 
 
+# Account-specific fallback for the four option IDs in the administrator's
+# December 2026 schedule and diagnostic. Never infer types from ID order.
+# Live option names and explicitly confirmed admin mappings take precedence.
+_SB_PAYROLL_ACCOUNT_OPTIONS = {
+    '1276470': 'Urlaub',
+    '1276471': 'Krank',
+    '1276472': 'Ignorieren',
+    '1432007': 'Ignorieren',
+}
+
+
 def _sb_payroll_type_schema(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS shiftbase_payroll_absence_types (
         option_id TEXT PRIMARY KEY, label TEXT NOT NULL, updated_at TEXT NOT NULL)""")
@@ -4552,6 +4563,23 @@ def _sb_payroll_import_absences(conn, year, month, drivers):
     # Confirmed local mappings fill missing IDs only; live labels take precedence.
     for row in conn.execute('SELECT option_id,label FROM shiftbase_payroll_absence_types').fetchall():
         options.setdefault(str(row['option_id']),str(row['label']))
+    # Match the already established tenant-specific IDs only; do not apply
+    # these defaults to arbitrary Shiftbase tenants or newly seen IDs.
+    observed = {_sb_id(_sb_payroll_absence_sub(entry),'absentee_option_id') for entry in absences}
+    fallback_count = 0
+    for ident,label in _SB_PAYROLL_ACCOUNT_OPTIONS.items():
+        if ident in observed and ident not in options:
+            # A named record is better evidence than a static fallback.
+            named = {_sb_payroll_absence_label(entry,_sb_payroll_absence_sub(entry),{})
+                     for entry in absences
+                     if _sb_id(_sb_payroll_absence_sub(entry),'absentee_option_id') == ident}
+            named.discard(None)
+            if named:
+                if len({_sbpay_norm(x) for x in named}) == 1:
+                    options[ident] = sorted(named)[0]
+                continue
+            options[ident] = label
+            fallback_count += 1
     missing_types = _sb_payroll_missing_types(absences,options,users,year,month)
     pairs, uid_counts, remote_names = _sb_verified_directory(users)
     local_names = Counter(_sbpay_norm(r['name']) for r in conn.execute('SELECT name FROM drivers').fetchall())
@@ -4615,8 +4643,9 @@ def _sb_payroll_import_absences(conn, year, month, drivers):
             + (f' {protected} manuelle Angaben beibehalten.' if protected else '')
             + (f' {len(uncertain)} Felder wegen unklarer Abwesenheitsdaten nicht geändert.' if uncertain else '')
             + ' Diagnose: ' + ', '.join(f'{key}: {value}' for key,value in sorted(diag.items()))
-            + f'; {live_option_count} Abwesenheitsarten aus API, {len(options)} insgesamt bekannt.'
-            + (' Typenabruf: ' + option_error if not live_option_count and option_error else '')
+            + f'; {len(options)} Abwesenheitsarten automatisch erkannt.'
+            + (f' ({fallback_count} über bekannte Konto-IDs)' if fallback_count else '')
+            + (' Typenabruf: ' + option_error if missing_types and not live_option_count and option_error else '')
             + (' API-Felder: ' + ', '.join(sorted(fields)[:40]) if diag.get('Status unklar') or diag.get('Datum unklar') else ''),
             {did: sorted(details.get(uid, set())) for did,uid in verified.items() if details.get(uid)}, missing_types)
     
