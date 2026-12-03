@@ -2702,11 +2702,11 @@ def admin_months():
                 conn.commit()
             except ShiftbaseIntegrationError as exc:
                 _portal_payroll_rollback(conn)
-                absence_sync = str(exc) + " – gespeicherte Angaben bleiben erhalten."
+                absence_sync = str(exc) + " – kein aktueller Abgleich möglich; zuletzt gespeicherte Angaben bleiben erhalten."
             except Exception:
                 _portal_payroll_rollback(conn)
                 app.logger.warning("Shiftbase payroll absence import failed", exc_info=False)
-                absence_sync = "Shiftbase-Abwesenheiten konnten nicht sicher geladen werden. Gespeicherte Angaben bleiben erhalten."
+                absence_sync = "Shiftbase-Abgleich fehlgeschlagen: angezeigte Angaben sind der letzte gespeicherte Stand."
         rows = {int(r["driver_id"]): r for r in conn.execute("SELECT * FROM monthly_data WHERE year=? AND month=?", (year,month)).fetchall()}
         adjustments: Dict[int, List[sqlite3.Row]] = {}
         for item in conn.execute("""
@@ -2956,7 +2956,7 @@ def admin_months():
     });
     </script>
     """, year=year, month=month, months=MONATE, month_released=month_released, editable=editable, locked_note=locked_note, absence_sync=absence_sync, absence_details=absence_details, drivers=drivers, rows=rows, adjustments=adjustments, adjustment_files=adjustment_files, group_adjustment_files=locals().get("group_adjustment_files", {}), fmt_signed=fmt_signed, fmt_hours=fmt_hours, fmt_v_input=fmt_v_input, fmt_decimal_input=fmt_decimal_input, fmt_balance_input=fmt_balance_input, signed_class=signed_class, row_v_enabled=row_v_enabled, row_get=row_get, employment_class=employment_class, vacation_display=vacation_display, sick_days_display=sick_days_display, sick_days_count=sick_days_count, global_v_all=global_v_all, fuel_voucher_count=fuel_voucher_count)
-    return base_page("Stunden für Lohnabrechnung", body, "payroll_hours")
+    return _sbpay_no_cache(make_response(base_page("Stunden für Lohnabrechnung", body, "payroll_hours")))
 
 
 @app.route("/admin/import-pdf", methods=["GET","POST"])
@@ -4322,7 +4322,11 @@ def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None
             # Payroll only imports recognized Krank and Urlaub. All other
             # categories and unknown IDs are skipped without user interaction.
             continue
-        if len(ids) != 1 or next(iter(ids)) not in verified_ids:
+        if len(ids) != 1:
+            uncertain.update((uid,kind) for uid in (ids & verified_ids if ids else verified_ids))
+            diag['Fahrer nicht zugeordnet'] += 1
+            continue
+        if next(iter(ids)) not in verified_ids:
             diag['Fahrer nicht zugeordnet'] += 1
             continue
         uid = next(iter(ids))
@@ -4360,8 +4364,19 @@ def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None
             if total is not None:
                 break
         if kind == 'sick_days':
-            # Sickness calendar is based on the certified interval.
-            days = {(first+shiftbase_timedelta(days=i)).day for i in range((last-first).days+1)}
+            # Match the schedule: Shiftbase can hide days with zero absence
+            # hours even though those dates lie inside the absence interval.
+            hide = _sb_value(sub, 'hide_days_without_hours', 'hide_days_without_value')
+            if hide is None:
+                hide = _sb_value(entry, 'hide_days_without_hours', 'hide_days_without_value')
+            if str(hide).strip().lower() in {'1','true','yes'}:
+                if selected is None:
+                    uncertain.add((uid,kind))
+                    diag['Kranktage nicht eindeutig'] += 1
+                    continue
+                days = {shiftbase_date.fromisoformat(d).day for d in selected}
+            else:
+                days = {(first+shiftbase_timedelta(days=i)).day for i in range((last-first).days+1)}
             sick[uid].update(days)
             diag['Krank erkannt'] += 1
         else:
@@ -4517,6 +4532,60 @@ def _sb_payroll_type_schema(conn):
         option_id TEXT PRIMARY KEY, label TEXT NOT NULL, updated_at TEXT NOT NULL)""")
 
 
+def _sb_payroll_absence_snapshot(params):
+    """Read all pages before allowing an authoritative replacement."""
+    result = []
+    offset = 0
+    expected = None
+    seen = set()
+    for _ in range(30):
+        response = _shiftbase_read_json('absentees', dict(params, limit=200, offset=offset))
+        items, next_offset = _shiftbase_items(response, 'absentees')
+        if not all(isinstance(item,dict) for item in items):
+            raise ShiftbaseIntegrationError('Shiftbase-Abwesenheitsliste ungültig.')
+        meta = _sb_get(response,'meta')
+        pagination = _sb_get(meta,'pagination')
+        for obj in (response,meta,pagination):
+            raw_total = _sb_value(obj,'total','total_count','total_records')
+            if raw_total is not None:
+                if not re.fullmatch(r'\d+',str(raw_total)):
+                    raise ShiftbaseIntegrationError('Shiftbase meldet eine ungültige Datensatzanzahl.')
+                total = int(raw_total)
+                if expected is not None and total != expected:
+                    raise ShiftbaseIntegrationError('Shiftbase-Liste wurde während des Abrufs verändert.')
+                expected = total
+            if next_offset is None:
+                next_offset = _sb_value(obj,'next_offset')
+        for item in items:
+            sub = _sb_payroll_absence_sub(item)
+            ident = _sb_id(sub,'id','absentee_id')
+            if ident:
+                if ident in seen:
+                    raise ShiftbaseIntegrationError('Shiftbase-Abwesenheitsliste enthält doppelte Einträge.')
+                seen.add(ident)
+        result.extend(items)
+        if len(result)>5000 or (expected is not None and len(result)>expected):
+            raise ShiftbaseIntegrationError('Shiftbase-Abwesenheitsliste unvollständig oder zu groß.')
+        if os.environ.get('SHIFTBASE_MOCK_DIR','').strip():
+            return result
+        if next_offset is not None:
+            if not re.fullmatch(r'\d+',str(next_offset)) or int(next_offset)<=offset or not items:
+                raise ShiftbaseIntegrationError('Shiftbase-Abwesenheitsliste konnte nicht vollständig geladen werden.')
+            offset = int(next_offset)
+            continue
+        if expected is not None:
+            if len(result)==expected:
+                return result
+            if not items:
+                raise ShiftbaseIntegrationError('Shiftbase-Abwesenheitsliste ist unvollständig.')
+            offset += len(items)
+            continue
+        if len(items)<200:
+            return result
+        offset += len(items)
+    raise ShiftbaseIntegrationError('Zu viele API-Seiten bei Shiftbase-Abwesenheiten.')
+
+
 def _sb_payroll_import_absences(conn, year, month, drivers):
     from collections import Counter
     mappings = _sb_mapping(conn)
@@ -4529,9 +4598,9 @@ def _sb_payroll_import_absences(conn, year, month, drivers):
         users = _shiftbase_get_all('users')
         params = {'min_date':start,'max_date':end}
         try:
-            absences = _shiftbase_get_all('absentees', dict(params, include='AbsenteeDay,AbsenteeOption,User'))
+            absences = _sb_payroll_absence_snapshot(dict(params, include='AbsenteeDay,AbsenteeOption,User'))
         except ShiftbaseIntegrationError:
-            absences = _shiftbase_get_all('absentees', params)
+            absences = _sb_payroll_absence_snapshot(params)
         options, _ = _sb_payroll_option_directory()
     finally:
         _SB_STEP_READ_TIMEOUT.reset(token)
@@ -4584,7 +4653,7 @@ def _sb_payroll_import_absences(conn, year, month, drivers):
         shiftbase_user_id TEXT NOT NULL, last_value TEXT NOT NULL,
         PRIMARY KEY(driver_id,year,month,field))""")
     # A release controls portal visibility, not admin absence synchronization.
-    changed, protected = 0, 0
+    changed, cleared, conflicts = 0, 0, 0
     for did, uid in verified.items():
         row = conn.execute('SELECT vacation_days,sick_days FROM monthly_data WHERE driver_id=? AND year=? AND month=?',(did,year,month)).fetchone()
         if not row:
@@ -4594,27 +4663,25 @@ def _sb_payroll_import_absences(conn, year, month, drivers):
                 continue
             current = str(row[field] or '')
             new = values[uid][field]
-            prior = conn.execute('SELECT last_value,shiftbase_user_id FROM shiftbase_payroll_absence_sync WHERE driver_id=? AND year=? AND month=? AND field=?',(did,year,month,field)).fetchone()
-            # Existing manually entered values take precedence. No silent
-            # deletion on an empty API response, even after an earlier import.
-            if not new:
-                continue
-            if (prior and (prior['shiftbase_user_id'] != uid or current != prior['last_value'])) or (not prior and current not in ('', new) and not (field == 'vacation_days' and current == '0')):
-                protected += 1
-                continue
+            # Shiftbase is authoritative for these two fields. A successful
+            # empty snapshot clears old values, including old manual entries.
+            # Unverified identities and ambiguous source records are excluded.
             if current != new:
                 cursor = conn.execute(f'UPDATE monthly_data SET {field}=?, updated_at=? WHERE driver_id=? AND year=? AND month=? AND COALESCE({field}, \'\')=?',(new,now_iso(),did,year,month,current))
                 if cursor.rowcount != 1:
-                    protected += 1
+                    conflicts += 1
                     continue
                 changed += 1
+                if current and not new:
+                    cleared += 1
             conn.execute("""INSERT INTO shiftbase_payroll_absence_sync(driver_id,year,month,field,shiftbase_user_id,last_value)
                 VALUES(?,?,?,?,?,?) ON CONFLICT(driver_id,year,month,field) DO UPDATE SET shiftbase_user_id=excluded.shiftbase_user_id,last_value=excluded.last_value""",(did,year,month,field,uid,new))
     if changed:
         audit(conn, 'shiftbase_absence_import', f'{year}-{month}: {changed} Felder')
-    return (f'Krank: {diag["Krank erkannt"]} Einträge; Urlaub: {diag["Urlaub erkannt"]} Einträge erkannt. '
-            f'{changed} Felder aktualisiert; {len(verified)} von {len(drivers)} Fahrern eindeutig zugeordnet.'
-            + (f' {protected} manuelle Angaben beibehalten.' if protected else '')
+    return (f'Live-Abgleich {now_iso()[:16].replace("T"," ")}: Krank: {diag["Krank erkannt"]} Einträge; Urlaub: {diag["Urlaub erkannt"]} Einträge. '
+            f'{changed} Felder aktualisiert (davon {cleared} geleert); {len(verified)} von {len(drivers)} Fahrern eindeutig zugeordnet.'
+            + (f' Bei {len(drivers)-len(verified)} Fahrern keine sichere Zuordnung – bisherige Werte unverändert.' if len(verified)<len(drivers) else '')
+            + (f' {conflicts} Felder gleichzeitig geändert – bitte neu laden.' if conflicts else '')
             + (f' {len(uncertain)} Urlaubs-/Krankheitsfelder wegen unklarer Daten nicht geändert.' if uncertain else '')
             + (f' {diag["Fahrer nicht zugeordnet"]} Krank-/Urlaubseinträge ohne eindeutige Fahrerzuordnung.' if diag.get('Fahrer nicht zugeordnet') else ''),
             {did: details[uid] for did,uid in verified.items() if details.get(uid)})
