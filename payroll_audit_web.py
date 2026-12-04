@@ -168,7 +168,7 @@ def register(app, admin_required, base_page, db_conn, csrf_token, csrf_check, no
         source,payroll,mappings,results,reviews=decode(run)
         counts=Counter(r["status"] for r in results)
         money=[v["cents"] for r in results for v in r["values"] if v["cents"] is not None]
-        body=render_template_string(RESULTS,run=run,source=source,payroll=payroll,results=results,
+        body=render_template_string(RESULTS,run=run,timesheets=source,payroll=payroll,results=results,
             reviews=reviews,counts=counts,labels=LABEL,status=STATUS,red=RED,green=GREEN,
             h=format_hours,m=format_money,token=csrf_token(),error=error,
             plus=sum(x for x in money if x>0),minus=sum(x for x in money if x<0),
@@ -368,12 +368,12 @@ HOME="""<div class="card"><h2>Neue Lohnabrechnungsprüfung</h2>
 RESULTS="""<div class="card"><h2>Prüfung {{ "%02d"|format(run.month) }}/{{run.year}}</h2>
 <p class="muted">Parser {{run.parser_version}} · Revision {{run.revision}} · {{run.created_at}}. Keine Lohnfreigabe. Unbekannte Werte werden als — angezeigt.</p>
 {% if error %}<p class="neg">{{error}}</p>{% endif %}
-<div class="grid grid-4"><div class="kpi">Soll-Datensätze<b>{{source.people|length}}</b></div><div class="kpi">DATEV-Abrechnungen<b>{{payroll.people|length}}</b></div><div class="kpi">Übereinstimmungen<b>{{counts.MATCH+counts.EXPLAINED_DIFFERENCE}}</b></div><div class="kpi">Abweichungen / fehlende Abrechnung<b>{{counts.DIFFERENCE+counts.MISSING_PAYROLL}}</b></div></div>
+<div class="grid grid-4"><div class="kpi">Soll-Datensätze<b>{{timesheets.people|length}}</b></div><div class="kpi">DATEV-Abrechnungen<b>{{payroll.people|length}}</b></div><div class="kpi">Übereinstimmungen<b>{{counts.MATCH+counts.EXPLAINED_DIFFERENCE}}</b></div><div class="kpi">Abweichungen / fehlende Abrechnung<b>{{counts.DIFFERENCE+counts.MISSING_PAYROLL}}</b></div></div>
 <p>Rechnerische Mehrvergütung: <strong>{{m(plus)}}</strong> · Mindervergütung: <strong>{{m(minus)}}</strong>. Nur eindeutig bezifferbare Abweichungen sind enthalten.</p>
 <p><a class="btn" href="{{url_for('admin_payroll_audit')}}">Neue Prüfung / Historie</a> <a class="btn" href="{{url_for('admin_payroll_audit_export',run_id=run.id)}}">Excel vollständig</a> <a class="btn" href="{{url_for('admin_payroll_audit_export',run_id=run.id,only='differences')}}">Excel für Lohnbüro</a></p>
-{% for issue in source.issues+payroll.issues %}<p class="neg">{{issue}}</p>{% endfor %}
-<details><summary>Verarbeitete PDF-Seiten</summary><p>Arbeitszeitquelle: {{source.manifest|length}} PDF-Seiten; DATEV: {{payroll.manifest|length}} PDF-Seiten.</p>
-{% for doc in [source,payroll] %}<p>{% for group in doc.manifest|groupby('type') %}{{group.grouper}}: {{group.list|length}} &nbsp; {% endfor %}</p>{% endfor %}</details></div>
+{% for issue in timesheets.issues+payroll.issues %}<p class="neg">{{issue}}</p>{% endfor %}
+<details><summary>Verarbeitete PDF-Seiten</summary><p>Arbeitszeitquelle: {{timesheets.manifest|length}} PDF-Seiten; DATEV: {{payroll.manifest|length}} PDF-Seiten.</p>
+{% for doc in [timesheets,payroll] %}<p>{% for group in doc.manifest|groupby('type') %}{{group.grouper}}: {{group.list|length}} &nbsp; {% endfor %}</p>{% endfor %}</details></div>
 <div class="card"><h2>Mitarbeiterübersicht</h2><p class="muted">Soll = Arbeitszeitquelle bzw. Cloud-Abrechnungsstunden; Ist = DATEV. Differenz = Ist minus Soll. Krankheit und Urlaub werden separat verglichen. DATEV-Tage sind nicht unabhängig bestätigt, soweit nicht ausdrücklich ausgewiesen.</p>
 <label>Suche <input id="audit-search" placeholder="Mitarbeiter / Personalnummer"></label>
 <label><input type="checkbox" id="audit-only"> Nur Auffälligkeiten</label>
