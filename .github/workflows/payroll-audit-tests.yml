@@ -10,11 +10,28 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: audit_test
+          POSTGRES_PASSWORD: synthetic_test_password
+          POSTGRES_DB: audit_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd 'pg_isready -U audit_test -d audit_test'
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install pypdf==5.9.0 'Flask>=3,<4' 'openpyxl>=3.1,<4' 'reportlab>=4,<5'
+      - run: python -m pip install pypdf==5.9.0 'Flask>=3,<4' 'openpyxl>=3.1,<4' 'reportlab>=4,<5' psycopg2-binary
       - run: python -m py_compile cloud_plus_minus_webapp.py payroll_audit.py payroll_audit_web.py
       - run: python -m unittest discover -s tests -v
+      - run: python -m unittest discover -s tests -v
+        env:
+          PAYROLL_AUDIT_TEST_DATABASE_URL: postgresql://audit_test:synthetic_test_password@127.0.0.1:5432/audit_test
