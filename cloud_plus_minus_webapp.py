@@ -15055,6 +15055,7 @@ def _payroll_audit_existing_mappings(conn, source, payroll, year, month):
     """
     from collections import Counter
     from payroll_audit import key
+    _sbpay_schema(conn)
     _portal_payroll_schema(conn)
     drivers = [dict(d) for d in conn.execute(
         'SELECT id,name,is_disposition FROM drivers').fetchall()]
