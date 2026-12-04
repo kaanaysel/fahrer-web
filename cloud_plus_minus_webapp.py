@@ -3652,7 +3652,13 @@ def _shiftbase_read_json(kind, params=None):
             if not f.is_file():
                 raise ShiftbaseIntegrationError(f'Testdatei timesheet_{ident}.json fehlt.')
             return json.loads(f.read_text(encoding='utf-8'))
-        f = Path(cfg['mock_dir']) / allowed[kind]
+        if kind == 'absence_detail':
+            ident = str((params or {}).get('_detail_id',''))
+            if not re.fullmatch(r'[0-9]{1,20}',ident):
+                raise ShiftbaseIntegrationError('Ungültige Abwesenheits-ID.')
+            f = Path(cfg['mock_dir']) / f'absence_{ident}.json'
+        else:
+            f = Path(cfg['mock_dir']) / allowed[kind]
         if not f.is_file():
             raise ShiftbaseIntegrationError(f'Testdatei {f.name} fehlt.')
         try:
@@ -3665,6 +3671,12 @@ def _shiftbase_read_json(kind, params=None):
         if not re.fullmatch(r'[0-9]{1,20}', ident):
             raise ShiftbaseIntegrationError('Ungueltige Timesheet-ID')
         path = '/timesheets/' + quote(ident, safe='')
+        params = None
+    elif kind == 'absence_detail':
+        ident = str((params or {}).get('_detail_id',''))
+        if not re.fullmatch(r'[0-9]{1,20}',ident):
+            raise ShiftbaseIntegrationError('Ungültige Abwesenheits-ID.')
+        path = os.environ.get('SHIFTBASE_ABSENTEES_PATH','/absentees').strip().rstrip('/') + '/' + quote(ident,safe='')
         params = None
     else:
         path = os.environ.get('SHIFTBASE_'+kind.upper()+'_PATH', defaults[kind]).strip()
@@ -4606,6 +4618,69 @@ def _sb_payroll_absence_snapshot(params):
     raise ShiftbaseIntegrationError('Zu viele API-Seiten bei Shiftbase-Abwesenheiten.')
 
 
+def _sb_payroll_enrich_absences(absences, verified_ids, options, year, month):
+    """Fetch details only if an approved, relevant record lacks daily data.
+
+    Never accept a detail response for a different employee or record.
+    Bound additional requests to avoid making the page unavailable.
+    """
+    start,end = _sb_month_window(year,month)
+    result = []
+    remaining = 6
+    token = _SB_STEP_READ_TIMEOUT.set(2)
+    try:
+        for entry in absences:
+            sub = _sb_payroll_absence_sub(entry)
+            kind = _sb_payroll_absence_kind(entry,sub,options)
+            uid = _sb_id(sub,'user_id','employee_id','user','employee') or _sb_id(_sb_get(entry,'User'),'id','user_id')
+            ident = _sb_id(sub,'id','absentee_id')
+            fr = _sb_day(_sb_value(sub,'startdate','start_date','date_start','date_from','min_date','start','date'))
+            to = _sb_day(_sb_value(sub,'enddate','end_date','date_end','date_to','max_date','end'))
+            hide = _sb_value(sub,'hide_days_without_hours','hide_days_without_value')
+            if hide is None:
+                hide = _sb_value(entry,'hide_days_without_hours','hide_days_without_value')
+            if (remaining and kind and uid in verified_ids and ident and re.fullmatch(r'[0-9]{1,20}',ident)
+                    and _sb_payroll_absence_status(entry,sub)=='approved'
+                    and str(_sb_get(sub,'deleted') or '').strip().lower() not in {'1','true','yes'}
+                    and fr and to and fr<=end and to>=start and fr<=to
+                    and str(hide).strip().lower() in {'1','true','yes'}
+                    and _sb_payroll_sick_visible_dates(entry,sub,fr,to) is None):
+                remaining -= 1
+                try:
+                    raw = _shiftbase_read_json('absence_detail',{'_detail_id':ident})
+                    detail = _sb_get(raw,'data') if isinstance(raw,dict) and _sb_get(raw,'data') is not None else raw
+                    if isinstance(detail,list) and len(detail)==1:
+                        detail = detail[0]
+                    if isinstance(detail,dict):
+                        ds = _sb_payroll_absence_sub(detail)
+                        duid = _sb_id(ds,'user_id','employee_id','user','employee') or _sb_id(_sb_get(detail,'User'),'id','user_id')
+                        dfr = _sb_day(_sb_value(ds,'startdate','start_date','date_start','date_from','min_date','start','date'))
+                        dto = _sb_day(_sb_value(ds,'enddate','end_date','date_end','date_to','max_date','end'))
+                        if (_sb_id(ds,'id','absentee_id')==ident and duid==uid and dfr==fr and dto==to
+                                and _sb_payroll_absence_status(detail,ds)=='approved'
+                                and str(_sb_get(ds,'deleted') or '').strip().lower() not in {'1','true','yes'}
+                                and _sb_payroll_absence_kind(detail,ds,options)==kind
+                                and _sb_payroll_sick_visible_dates(detail,ds,fr,to) is not None):
+                            # Copy only day-level breakdowns. Keep original
+                            # record identity, dates, status and type.
+                            merged = dict(sub)
+                            for field in ('AbsenteeDay','AbsenteeDays','AbsenceDays','daily_hours','daily_breakdown'):
+                                dayrows = _sb_value(ds,field)
+                                if dayrows is None:
+                                    dayrows = _sb_value(detail,field)
+                                if dayrows is not None:
+                                    merged[field] = dayrows
+                            candidate = dict(entry,Absentee=merged)
+                            if _sb_payroll_sick_visible_dates(candidate,merged,fr,to) is not None:
+                                entry = candidate
+                except ShiftbaseIntegrationError:
+                    pass  # The parser will retain the prior value and warn.
+            result.append(entry)
+    finally:
+        _SB_STEP_READ_TIMEOUT.reset(token)
+    return result
+
+
 def _sb_payroll_identity_key(name):
     key = _sbpay_shiftbase_name_key(name)
     # Explicit, screenshot-confirmed alias; never guess nicknames for others.
@@ -4673,6 +4748,7 @@ def _sb_payroll_import_absences(conn, year, month, drivers):
             options[ident] = label
     all_local = conn.execute('SELECT id,name FROM drivers').fetchall()
     verified = _sb_payroll_verified_drivers(drivers,all_local,mappings,users)
+    absences = _sb_payroll_enrich_absences(absences,set(verified.values()),options,year,month)
     values, uncertain, details, diag, fields = _sb_payroll_absence_values(absences, set(verified.values()), year, month, options)
     conn.execute("""CREATE TABLE IF NOT EXISTS shiftbase_payroll_absence_sync (
         driver_id INTEGER NOT NULL REFERENCES drivers(id) ON DELETE CASCADE,
