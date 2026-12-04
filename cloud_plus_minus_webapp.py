@@ -2147,6 +2147,7 @@ def base_page(title: str, body: str, active: str = "dashboard") -> str:
         ("payroll_hours","Stunden für Lohnabrechnung",url_for("admin_months")),
         ("shiftbase", "Shiftbase-Abgleich", url_for("admin_shiftbase_abgleich")),
         ("shiftbase_payroll", "Lohnabrechnungen", url_for("admin_shiftbase_payroll")),
+        ("payroll_audit", "Lohnabrechnungsprüfung", url_for("admin_payroll_audit")),
         ("exports","Export/Backup",url_for("admin_exports")), ("cleanup","Aufräumen",url_for("admin_cleanup")), ("portal","Fahrerportal",url_for("driver_login")),
     ]
     flashes = "".join(f'<div class="flash {"ok" if c=="ok" else "err"}">{m}</div>' for c,m in get_flashed_messages(with_categories=True))
@@ -15047,6 +15048,12 @@ def _portal_payroll_private_pages(response):
     if request.endpoint in ('driver_years','driver_months_for_year','driver_month_detail','driver_payroll_pdf'):
         return _sbpay_no_cache(response)
     return response
+
+# Independent, read-only payroll audit; reuse the existing admin and PDF identity protections.
+from payroll_audit_web import register as _register_payroll_audit
+_register_payroll_audit(app, admin_login_required, base_page, db_conn,
+    _sb_csrf_token, _sb_verified_post_csrf, _sbpay_no_cache,
+    _sbpay_identity_from_page, _sbpay_document_type)
 
 if __name__ == "__main__":
     ensure_paths()
