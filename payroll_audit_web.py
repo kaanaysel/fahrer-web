@@ -59,9 +59,10 @@ def source_key(person):
         return "driver:"+str(person["driver_id"])+":"+sha256(key(person["name"]).encode()).hexdigest()
     # Do not assume a sort prefix is a personnel number. Bind remembered
     # mapping to an exact source name and available birth-date evidence.
-    if not person.get("birth"):
+    identity=person.get("birth") or person.get("source_identity")
+    if not identity:
         return None
-    return "pdf:"+sha256((key(person["name"])+"|"+person["birth"]).encode()).hexdigest()
+    return "pdf:"+sha256((key(person["name"])+"|"+identity).encode()).hexdigest()
 
 
 def remembered_mappings(conn, source, payroll):
@@ -145,7 +146,7 @@ def cloud_source(conn, year, month, verified_pdf=None):
     return {"people":people,"issues":issues,"manifest":verified_pdf["manifest"] if verified_pdf else []}
 
 
-def register(app, admin_required, base_page, db_conn, csrf_token, csrf_check, no_cache, identity, document_type):
+def register(app, admin_required, base_page, db_conn, csrf_token, csrf_check, no_cache, identity, document_type, known_mappings=None):
     """Register routes after the existing Flask application has been initialized."""
     def page(body, code=200):
         return no_cache(make_response(base_page("Lohnabrechnungsprüfung",body,"payroll_audit"),code))
@@ -195,6 +196,11 @@ def register(app, admin_required, base_page, db_conn, csrf_token, csrf_check, no
                     schema(conn)
                     source=parsed if mode=="pdf" else cloud_source(conn,year,month,parsed)
                     mappings=remembered_mappings(conn,source,payroll)
+                    if known_mappings:
+                        existing=known_mappings(conn,source,payroll,year,month)
+                        for k,v in existing.items():
+                            if k not in mappings and v not in mappings.values():
+                                mappings[k]=v
                     results=compare(source,payroll,mappings)
                     run_id=secrets.token_hex(16)
                     conn.execute("""INSERT INTO payroll_audit_runs
@@ -251,7 +257,7 @@ def register(app, admin_required, base_page, db_conn, csrf_token, csrf_check, no
                 new_results=compare(source,payroll,mappings)
                 remember=request.form.get("remember")=="yes"
                 if remember and not source_key(person):
-                    raise AuditError("Dauerhafte Zuordnung benötigt eine eindeutige Cloud-ID oder Geburtsdatum.")
+                    raise AuditError("Dauerhafte Zuordnung benötigt eine eindeutige Cloud-ID oder eine Kennung im Arbeitszeitnachweis.")
             elif action=="unmap":
                 mappings.pop(str(source_id),None)
                 new_results=compare(source,payroll,mappings)
@@ -384,7 +390,7 @@ RESULTS="""<div class="card"><h2>Prüfung {{ "%02d"|format(run.month) }}/{{run.y
 {% if p %}<p>DATEV PDF-Seite {{p.page}}</p><ul>{% for item in p['items'] %}<li>{{item.code}} {{item.description}}: {{h(item.seconds)}} h × {{m(item.rate_cents)}} = {{m(item.amount_cents)}}</li>{% endfor %}</ul>{% endif %}
 {% for v in r['values'] %}<p>{{labels[v.category]}}: erfasst {{h(v.recorded)}} h; Soll {{h(v.expected)}} h; Ist {{h(v.actual)}} h; Differenz {{h(v.difference)}} h; rechnerisch {{m(v.cents)}}</p>{% endfor %}
 {% for n in r.notes %}<p class="muted">{{n}}</p>{% endfor %}
-{% if s and not p %}<form method="post" action="{{url_for('admin_payroll_audit_review',run_id=run.id)}}"><input type="hidden" name="csrf_token" value="{{token}}"><input type="hidden" name="revision" value="{{run.revision}}"><input type="hidden" name="action" value="map"><input type="hidden" name="source" value="{{s.page}}">
+{% if s and (not p or r.status=='REVIEW_REQUIRED') %}<form method="post" action="{{url_for('admin_payroll_audit_review',run_id=run.id)}}"><input type="hidden" name="csrf_token" value="{{token}}"><input type="hidden" name="revision" value="{{run.revision}}"><input type="hidden" name="action" value="map"><input type="hidden" name="source" value="{{s.page}}">
 <p>Zuordnungsvorschläge sind keine Identitätsbestätigung.</p><select name="target" required><option value="">DATEV-Empfänger wählen</option>{% for c in r.candidates %}<option value="{{c.page}}">{{c.name}} · {{c.number}} (Vorschlag {{c.score}}%)</option>{% endfor %}<optgroup label="Alle DATEV-Abrechnungen">{% for x in payroll.people %}<option value="{{x.page}}">{{x.name}} · {{x.number}}</option>{% endfor %}</optgroup></select>
 <p><label><input type="checkbox" name="confirm" value="yes" required> Identität anhand der Originalunterlagen bestätigt</label></p>
 <p><label><input type="checkbox" name="remember" value="yes"> Zuordnung für künftige Prüfungen merken</label></p><button class="btn" type="submit">Zuordnen und neu berechnen</button></form>{% endif %}
