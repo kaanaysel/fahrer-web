@@ -181,7 +181,7 @@ class ExistingAppTests(unittest.TestCase):
         import importlib
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
-            with patch.dict(os.environ, {"PORTAL_DATA_DIR":directory, "DATABASE_URL":"",
+            with patch.dict(os.environ, {"PORTAL_DATA_DIR":directory, "DATABASE_URL":os.environ.get("PAYROLL_AUDIT_TEST_DATABASE_URL",""),
                     "PORTAL_SECRET_KEY":"synthetic-test-secret","ADMIN_PASSWORD":"synthetic-test-password"}):
                 module=importlib.import_module("cloud_plus_minus_webapp")
                 app=module.app
@@ -214,6 +214,14 @@ class ExistingAppTests(unittest.TestCase):
                     self.assertIn("Test Person",page.get_data(as_text=True))
                     self.assertIn("Abweichung",page.get_data(as_text=True))
                     self.assertEqual(client.get(result.location+"/export.xlsx").status_code,200)
+                # A review comment is a separate revision, never an edited payroll value.
+                reviewed=client.post(result.location+"/review",data={"csrf_token":"synthetic-csrf","revision":"0",
+                    "action":"comment","source":str(did),"pay_page":"1","comment":"Synthetic review",
+                    "checked":"yes"})
+                self.assertEqual(reviewed.status_code,302)
+                reviewed_page=client.get(reviewed.location).get_data(as_text=True)
+                self.assertIn("Synthetic review",reviewed_page)
+                self.assertIn("Abweichung",reviewed_page)
                 # With no verifiable absence source the cloud audit must not assume zero.
                 result=client.post(home,data={"csrf_token":"synthetic-csrf","year":"2026","month":"2","mode":"cloud",
                         "payroll_pdf":(BytesIO(sample_payroll()),"datev.pdf")})
