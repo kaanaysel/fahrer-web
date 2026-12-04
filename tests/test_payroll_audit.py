@@ -175,5 +175,55 @@ class WebTests(unittest.TestCase):
         self.assertTrue(exported.data.startswith(b"PK"))
 
 
+
+class ExistingAppTests(unittest.TestCase):
+    def test_existing_app_navigation_upload_and_cloud_data_unchanged(self):
+        import importlib
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, {"PORTAL_DATA_DIR":directory, "DATABASE_URL":"",
+                    "PORTAL_SECRET_KEY":"synthetic-test-secret","ADMIN_PASSWORD":"synthetic-test-password"}):
+                module=importlib.import_module("cloud_plus_minus_webapp")
+                app=module.app
+                app.testing=True
+                client=app.test_client()
+                home="/admin/lohnabrechnungspruefung"
+                self.assertEqual(client.get(home).status_code,302)
+                with client.session_transaction() as session:
+                    session["admin_ok"]=True
+                    session["shiftbase_csrf"]="synthetic-csrf"
+                first=client.get(home)
+                self.assertEqual(first.status_code,200)
+                self.assertIn("Lohnabrechnungsprüfung",first.get_data(as_text=True))
+                self.assertIn("no-store",first.headers.get("Cache-Control",""))
+                with module.db_conn() as conn:
+                    now=module.now_iso()
+                    cursor=conn.execute("""INSERT INTO drivers(name,username,password_hash,created_at,updated_at)
+                        VALUES (?,?,?,?,?)""",("Test Person","synthetic-audit","unused",now,now))
+                    did=cursor.lastrowid
+                    conn.execute("""INSERT INTO monthly_data(driver_id,year,month,worked_hours,payroll_hours,updated_at)
+                        VALUES (?,?,?,?,?,?)""",(did,2026,2,8,7.5,now))
+                    conn.commit()
+                for mode in ("pdf","cloud"):
+                    result=client.post(home,data={"csrf_token":"synthetic-csrf","year":"2026","month":"2","mode":mode,
+                        "shiftbase_pdf":(BytesIO(sample_shift()),"shift.pdf"),
+                        "payroll_pdf":(BytesIO(sample_payroll()),"datev.pdf")})
+                    self.assertEqual(result.status_code,302,result.get_data(as_text=True)[:500])
+                    page=client.get(result.location)
+                    self.assertEqual(page.status_code,200)
+                    self.assertIn("Test Person",page.get_data(as_text=True))
+                    self.assertIn("Abweichung",page.get_data(as_text=True))
+                    self.assertEqual(client.get(result.location+"/export.xlsx").status_code,200)
+                # With no verifiable absence source the cloud audit must not assume zero.
+                result=client.post(home,data={"csrf_token":"synthetic-csrf","year":"2026","month":"2","mode":"cloud",
+                        "payroll_pdf":(BytesIO(sample_payroll()),"datev.pdf")})
+                self.assertEqual(result.status_code,302)
+                self.assertIn("Keine pauschale Umrechnung",client.get(result.location).get_data(as_text=True))
+                with module.db_conn() as conn:
+                    row=conn.execute("SELECT worked_hours,payroll_hours FROM monthly_data WHERE driver_id=?",(did,)).fetchone()
+                    self.assertEqual((row["worked_hours"],row["payroll_hours"]),(8,7.5))
+                    self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM portal_payroll_documents").fetchone()["n"],0)
+
+
 if __name__=="__main__":
     unittest.main()
