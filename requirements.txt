@@ -12,3 +12,6 @@ playwright==1.57.0
 
 # Verschluesselte Speicherung der Shiftbase-Browsersitzung in der Cloud.
 cryptography>=44,<50
+
+# Local payroll audit: Excel export, no external service.
+openpyxl>=3.1,<4
