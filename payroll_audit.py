@@ -133,7 +133,7 @@ def parse_shiftbase(data, year, month):
                     for a in ABS.finditer(rest):
                         label = a["label"].strip()
                         # A preceding shift fragment is not an absence label.
-                        label = next((v for v in ABSENCE if label==v or label.endswith(" "+v)), label)
+                        label = next((v for v in sorted(ABSENCE,key=len,reverse=True) if label==v or label.endswith(" "+v)), label)
                         category = ABSENCE.get(label,"unknown")
                         entry = {"day":day,"category":category,"label":label,
                                  "part":a["part"],"seconds":seconds(a["time"]),"page":no}
@@ -288,7 +288,7 @@ def compare(shift,datev,manual=None):
             continue
         a=key(s["name"])
         matches=[p for p in pp if key(p["name"])==a and a and sc[a]==pc[a]==1]
-        if len(matches)==1:
+        if len(matches)==1 and matches[0]["page"] not in manual.values():
             p=matches[0]
             if not (s.get("birth") and p.get("birth_short") and date.fromisoformat(s["birth"]).strftime("%d%m%y")!=p["birth_short"]):
                 proposed[s["page"]]=p["page"]
@@ -301,18 +301,22 @@ def compare(shift,datev,manual=None):
         p=ps.get(proposed.get(s["page"]))
         if p and (counts[p["page"]]!=1 or not p["number"] or nums[p["number"]]!=1):
             p=None
-        r={"name":s["name"],"shift_page":s["page"],"pay_page":None,"number":"","values":[],
+        r={"name":s["name"],"shift_page":s["page"],"pay_page":None,"number":"","values":[],"worked":s.get("worked",s["values"]["work"]),"cloud":bool(s.get("cloud")),
            "notes":list(s["notes"])+list(s["issues"]),"status":"REVIEW_REQUIRED","candidates":[]}
         results.append(r)
         if not p:
             r["candidates"]=candidates(s,[p for p in pp if p["page"] not in used])
-            if not s["issues"] and not shift["issues"] and not datev["issues"] and not any(c["score"]>=65 for c in r["candidates"]):
-                r["status"]="MISSING_PAYROLL" if any(s["values"].values()) else "NO_ACTIVITY"
+            if not s["issues"] and not shift["issues"] and not datev["issues"] and not any(c["score"]>=75 for c in r["candidates"]):
+                r["status"]="MISSING_PAYROLL" if any(v is not None and v>0 for v in s["values"].values()) else "REVIEW_REQUIRED" if any(v is None for v in s["values"].values()) else "NO_ACTIVITY"
             for c in CATEGORIES:
                 r["values"].append({"category":c,"recorded":s["values"][c],"expected":s["values"][c],"actual":None,"difference":None,"cents":None})
             continue
         used.add(p["page"])
         r.update(pay_page=p["page"],number=p["number"],pay_name=p["name"])
+        if s.get("birth") and p.get("birth_short") and date.fromisoformat(s["birth"]).strftime("%d%m%y")!=p["birth_short"]:
+            r["notes"].append("Geburtsdatum widerspricht Zuordnung; Identität erneut prüfen.")
+            r["status"]="REVIEW_REQUIRED"
+            continue
         r["notes"].extend(p["issues"]+p["notes"])
         salary=any(i["category"] in ("salary","amount") for i in p["items"])
         bad=bool(s["issues"] or p["issues"] or shift["issues"] or datev["issues"])
@@ -321,13 +325,13 @@ def compare(shift,datev,manual=None):
             r["notes"].append("Dokumentierte Krankheit ohne Entgeltfortzahlung: %s Stunden."%(Decimal(excluded)/3600))
         for c in CATEGORIES:
             recorded=s["values"][c]
-            expected=recorded-(excluded if c=="sick" else 0)
+            expected=None if recorded is None else recorded-(excluded if c=="sick" else 0)
             actual=None if bad or salary else p["values"][c]
-            diff=None if actual is None else actual-expected
+            diff=None if actual is None or expected is None else actual-expected
             rates={i["rate_cents"] for i in p["items"] if i["category"]==c and i["rate_cents"] is not None}
             money=None if diff is None else (0 if diff==0 else cents(Decimal(diff)*next(iter(rates))/360000) if len(rates)==1 else None)
             r["values"].append({"category":c,"recorded":recorded,"expected":expected,"actual":actual,"difference":diff,"cents":money,
-                                "days":len({a["day"] for a in s["absences"] if a["category"]==c}) if c!="work" else None})
+                                "days":len({a["day"] for a in s["absences"] if a["category"]==c}) if c!="work" and not s.get("cloud") else None})
         if bad:
             r["status"]="REVIEW_REQUIRED"
         elif salary:
@@ -335,6 +339,8 @@ def compare(shift,datev,manual=None):
             r["notes"].append("Pauschale Vergütung – kein direkter Stundenvergleich.")
         elif any(v["difference"] for v in r["values"]):
             r["status"]="DIFFERENCE"
+        elif any(v["difference"] is None for v in r["values"]):
+            r["status"]="REVIEW_REQUIRED"
         elif excluded:
             r["status"]="EXPLAINED_DIFFERENCE"
         elif p["notes"] or s["notes"]:
