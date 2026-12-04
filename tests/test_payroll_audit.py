@@ -26,8 +26,8 @@ def pdf(lines_by_page):
     return output.getvalue()
 
 
-def sample_shift():
-    daily=["Arbeitszeitnachweis 01.02.2026 - 28.02.2026","01 Test Person 01.01.1980 Die Taxizentrale",
+def sample_shift(name="Test Person"):
+    daily=["Arbeitszeitnachweis 01.02.2026 - 28.02.2026",f"01 {name} 01.01.1980 Die Taxizentrale",
            "Insgesamt gearbeitet","Stunden Schichten Pausen Abwesenheiten"]
     for day in range(1,29):
         wd=("Mo","Di","Mi","Do","Fr","Sa","So")[date(2026,2,day).weekday()]
@@ -35,7 +35,7 @@ def sample_shift():
            3:"- Urlaub. Ganzer Tag. (5S 0M)",4:"- Urlaub. Ganzer Tag. (0S 0M)"}.get(day,"-")
         daily.append(f"{wd} {day:02d} {v}")
     daily.append("Summe: 7S 30M 11S 30M")
-    return pdf([daily,["Arbeitsstunden","Gearbeitet: 7S 30M","Abwesenheiten","gebraucht: 11S 30M","Datum 01 Test Person 01.01.1980"]])
+    return pdf([daily,["Arbeitsstunden","Gearbeitet: 7S 30M","Abwesenheiten","gebraucht: 11S 30M",f"Datum 01 {name} 01.01.1980"]])
 
 
 def sample_payroll():
@@ -174,6 +174,27 @@ class WebTests(unittest.TestCase):
         self.assertEqual(exported.status_code,200)
         self.assertTrue(exported.data.startswith(b"PK"))
 
+
+
+    def test_manual_mapping_is_explicit_and_remembered(self):
+        home="/admin/lohnabrechnungspruefung"
+        def start():
+            return self.client.post(home,headers=self.header,data={"csrf_token":"test","year":"2026","month":"2",
+                "mode":"pdf","shiftbase_pdf":(BytesIO(sample_shift("Test Other Person")),"shift.pdf"),
+                "payroll_pdf":(BytesIO(sample_payroll()),"datev.pdf")})
+        r=start()
+        self.assertEqual(r.status_code,302)
+        denied=self.client.post(r.location+"/review",headers=self.header,data={"csrf_token":"test","revision":"0",
+            "action":"map","source":"1","target":"1"})
+        self.assertEqual(denied.status_code,422)
+        assigned=self.client.post(r.location+"/review",headers=self.header,data={"csrf_token":"test","revision":"0",
+            "action":"map","source":"1","target":"1","confirm":"yes","remember":"yes"})
+        self.assertEqual(assigned.status_code,302)
+        repeated=start()
+        self.assertEqual(repeated.status_code,302)
+        html=self.client.get(repeated.location,headers=self.header).get_data(as_text=True)
+        self.assertIn("Test Other Person",html)
+        self.assertIn("DATEV-Name: Test Person",html)
 
 
 class ExistingAppTests(unittest.TestCase):
