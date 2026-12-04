@@ -2819,7 +2819,7 @@ def admin_months():
       .sb-absence-period{font-variant-numeric:tabular-nums;margin-top:3px;white-space:normal}
       .sb-absence-warning{font-size:.92em;margin-top:4px;color:#92400e;overflow-wrap:anywhere}
       </style>
-      {% if absence_sync %}<p class="muted" role="status"><b>Shiftbase:</b> {{ absence_sync }} <small>Urlaub und Krank: im Kalender markierte Tage, nicht Urlaubskontostand.</small></p>{% endif %}
+      {% if absence_sync %}<p class="muted" role="status"><b>Shiftbase:</b> {{ absence_sync }} <small>Urlaub und Krank: nur Tage mit bestätigten positiven Tageswerten aus Shiftbase, keine Kalenderspannen.</small></p>{% endif %}
       {% if absence_review is not none %}
       <style>
       .sb-review{border:1px solid #d5dce7;border-radius:10px;padding:12px;margin:10px 0;background:#fff;color:#17233a}
@@ -4358,23 +4358,37 @@ def _sb_payroll_daily_dates(entry, sub, fr, to):
     return None
 
 
-def _sb_payroll_sick_visible_dates(entry, sub, fr, to):
-    """Read visible absence dates using daily hours or explicit day units."""
+def _sb_payroll_schedule_dates(entry, sub, fr, to, start, end):
+    """Only explicit positive daily absence values; never expand a date range.
+
+    The public absence detail API exposes day-level values used to determine
+    whether an absence has hours/days on the schedule. A zero-value calendar
+    date is not a payroll day. Return None if the evidence is incomplete.
+    """
     def duration(value):
         number = _sb_number(value)
         if number is not None:
             return number if number >= 0 else None
-        match = re.fullmatch(r'(\d+):([0-5]\d)(?::([0-5]\d))?', str(value or ''))
+        match = re.fullmatch(r'(\d+):([0-5]\d)(?::([0-5]\d))?',str(value or ''))
         if match:
-            return Decimal(match[1]) + Decimal(match[2])/60 + Decimal(match[3] or 0)/3600
+            return Decimal(match[1])+Decimal(match[2])/60+Decimal(match[3] or 0)/3600
         return None
 
-    for obj in (sub, entry):
-        for field in ('AbsenteeDay', 'AbsenteeDays', 'AbsenceDays', 'daily_hours', 'daily_breakdown'):
-            rows = _sb_get(obj, field)
-            if isinstance(rows, dict):
-                if rows and all(_sb_day(k) == k for k in rows):
-                    rows = [dict(v, date=k) if isinstance(v, dict) else {'date':k,'hours':v} for k,v in rows.items()]
+    unit = _sbpay_norm(_sb_value(sub,'absence_unit') or _sb_value(entry,'absence_unit'))
+    day_unit = unit in {'day','days','dag','dagen','tag','tage'}
+    hour_unit = unit in {'hour','hours','uur','uren','stunde','stunden'}
+    first,last = max(fr,start),min(to,end)
+    if first>last:
+        return set()
+    required = (shiftbase_date.fromisoformat(last)-shiftbase_date.fromisoformat(first)).days+1
+    full_span = (shiftbase_date.fromisoformat(to)-shiftbase_date.fromisoformat(fr)).days+1
+    candidates = []
+    for obj in (sub,entry):
+        for field in ('AbsenteeDay','AbsenteeDays','AbsenceDays','daily_hours','daily_breakdown'):
+            rows = _sb_get(obj,field)
+            if isinstance(rows,dict):
+                if rows and all(_sb_day(k)==k for k in rows):
+                    rows = [dict(v,date=k) if isinstance(v,dict) else {'date':k,'hours':v} for k,v in rows.items()]
                 else:
                     rows = _sb_value(rows,'data','items','days')
             if not isinstance(rows,list) or not rows:
@@ -4386,37 +4400,61 @@ def _sb_payroll_sick_visible_dates(entry, sub, fr, to):
                 if isinstance(inner,dict):
                     row = inner
                 day = _sb_day(_sb_value(row,'date','day','start_date','startdate'))
-                hours = duration(_sb_value(row,'hours','total_hours','absence_hours','hours_per_day','total'))
-                unit = _sb_number(_sb_value(row,'day_total','days','amount_of_days'))
-                if hours is None and unit is not None and 0 <= unit <= 1:
-                    hours = unit
-                if not day or not fr <= day <= to or hours is None:
+                hours = duration(_sb_value(row,'hours','total_hours','absence_hours','hours_per_day'))
+                # Some payloads use total as their sole hour value.
+                total = duration(_sb_value(row,'total'))
+                if hours is None:
+                    hours = total
+                elif total is not None and (hours>0)!=(total>0) and not day_unit:
                     valid = False
                     break
-                if day in by_date and by_date[day] != hours:
+                units = _sb_number(_sb_value(row,'day_total','days','amount_of_days'))
+                if units is not None and not 0<=units<=1:
+                    units = None
+                if day_unit and units is not None:
+                    value = units
+                    mode = 'days'
+                elif hours is not None:
+                    value = hours
+                    mode = 'hours'
+                elif not hour_unit and units is not None:
+                    value = units
+                    mode = 'days'
+                else:
                     valid = False
                     break
-                by_date[day] = hours
-            if valid and by_date:
-                # A nonempty approved sickness with no visible days is
-                # ambiguous: preserve the last verified value rather than
-                # turning the entire sickness into an empty calendar.
-                selected = {day for day,hours in by_date.items() if hours > 0}
-                if not selected:
-                    continue
-                span = (shiftbase_date.fromisoformat(to)-shiftbase_date.fromisoformat(fr)).days+1
-                if len(by_date) != span:
-                    # Missing daily rows are safe only if their absence is
-                    # consistent with the total hours of the source record.
-                    source_total = duration(_sb_value(sub,'hours','total_hours','absence_hours'))
-                    if source_total is None or sum(by_date.values()) != source_total:
-                        continue
-                return selected
-    return None
+                if not day or not fr<=day<=to or (day in by_date and by_date[day]!=(mode,value)):
+                    valid = False
+                    break
+                by_date[day] = (mode,value)
+            if not valid or not by_date:
+                continue
+            modes = {mode for mode,_ in by_date.values()}
+            if len(modes)!=1:
+                continue
+            mode = next(iter(modes))
+            aggregate = (_sb_number(_sb_value(sub,'day_total','days','total_days')) if mode=='days'
+                         else duration(_sb_value(sub,'hours','total_hours','absence_hours')))
+            summed = sum(value for _,value in by_date.values())
+            covered = sum(first<=day<=last for day in by_date)
+            # If we have only sparse rows, the complete source total must
+            # account for every positive day. Never infer a missing day.
+            if covered!=required and (aggregate is None or summed!=aggregate):
+                continue
+            # A complete full-period breakdown must agree with the source
+            # total when it is available. Conflicts trigger a detail fetch.
+            if len(by_date)==full_span and aggregate is not None and summed!=aggregate:
+                continue
+            if aggregate is not None and summed>aggregate:
+                continue
+            candidates.append({day for day,(_,value) in by_date.items() if value>0 and first<=day<=last})
+    if not candidates or any(candidate!=candidates[0] for candidate in candidates[1:]):
+        return None
+    return candidates[0]
 
 
 def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None):
-    """Count dates marked in the calendar, not vacation balance units."""
+    """Count only confirmed positive daily values for payroll, not calendar ranges."""
     from collections import defaultdict, Counter
     start, end = _sb_month_window(year, month)
     dates = defaultdict(set)
@@ -4479,23 +4517,13 @@ def _sb_payroll_absence_values(absences, verified_ids, year, month, options=None
             issue('Genehmigung steht aus.' if status=='excluded' else ('Genehmigungsstatus unklar.' if status!='approved' else 'Beginn oder Ende fehlt bzw. ist ungültig.'),uid)
             diag['Status/Datum unklar'] += 1
             continue
-        first = shiftbase_date.fromisoformat(max(start,fr))
-        last = shiftbase_date.fromisoformat(min(end,to))
-        hide = _sb_value(sub,'hide_days_without_hours','hide_days_without_value')
-        if hide is None:
-            hide = _sb_value(entry,'hide_days_without_hours','hide_days_without_value')
-        if str(hide).strip().lower() in {'1','true','yes'}:
-            visible = _sb_payroll_sick_visible_dates(entry,sub,fr,to)
-            if visible is None:
-                uncertain.add((uid,kind))
-                diag['Tagesdaten unklar'] += 1
-                issue('Tagesdaten fehlen oder sind widersprüchlich; bisheriger Wert bleibt erhalten.',uid)
-                continue
-            days = {shiftbase_date.fromisoformat(d).day for d in visible if start<=d<=end}
-        else:
-            # The calendar shows the whole confirmed interval, including
-            # weekends, holidays, future dates and the part in this month.
-            days = {(first+shiftbase_timedelta(days=i)).day for i in range((last-first).days+1)}
+        visible = _sb_payroll_schedule_dates(entry,sub,fr,to,start,end)
+        if visible is None:
+            uncertain.add((uid,kind))
+            diag['Tagesdaten unklar'] += 1
+            issue('Dienstplan-Tageswerte fehlen oder stimmen nicht mit der Summe überein; keine Schätzung, bisheriger Wert bleibt erhalten.',uid)
+            continue
+        days = {shiftbase_date.fromisoformat(d).day for d in visible}
         dates[(uid,kind)].update(days)
         diag['Krank erkannt' if kind=='sick_days' else 'Urlaub erkannt'] += 1
 
@@ -4695,15 +4723,11 @@ def _sb_payroll_enrich_absences(absences, verified_ids, options, year, month):
             ident = _sb_id(sub,'id','absentee_id')
             fr = _sb_day(_sb_value(sub,'startdate','start_date','date_start','date_from','min_date','start','date'))
             to = _sb_day(_sb_value(sub,'enddate','end_date','date_end','date_to','max_date','end'))
-            hide = _sb_value(sub,'hide_days_without_hours','hide_days_without_value')
-            if hide is None:
-                hide = _sb_value(entry,'hide_days_without_hours','hide_days_without_value')
             if (remaining and kind and uid in verified_ids and ident and re.fullmatch(r'[0-9]{1,20}',ident)
                     and _sb_payroll_absence_status(entry,sub)=='approved'
                     and str(_sb_get(sub,'deleted') or '').strip().lower() not in {'1','true','yes'}
                     and fr and to and fr<=end and to>=start and fr<=to
-                    and str(hide).strip().lower() in {'1','true','yes'}
-                    and _sb_payroll_sick_visible_dates(entry,sub,fr,to) is None):
+                    and _sb_payroll_schedule_dates(entry,sub,fr,to,start,end) is None):
                 remaining -= 1
                 try:
                     raw = _shiftbase_read_json('absence_detail',{'_detail_id':ident})
@@ -4719,19 +4743,12 @@ def _sb_payroll_enrich_absences(absences, verified_ids, options, year, month):
                                 and _sb_payroll_absence_status(detail,ds)=='approved'
                                 and str(_sb_get(ds,'deleted') or '').strip().lower() not in {'1','true','yes'}
                                 and _sb_payroll_absence_kind(detail,ds,options)==kind
-                                and _sb_payroll_sick_visible_dates(detail,ds,fr,to) is not None):
+                                and _sb_payroll_schedule_dates(detail,ds,fr,to,start,end) is not None):
                             # Copy only day-level breakdowns. Keep original
                             # record identity, dates, status and type.
-                            merged = dict(sub)
-                            for field in ('AbsenteeDay','AbsenteeDays','AbsenceDays','daily_hours','daily_breakdown'):
-                                dayrows = _sb_value(ds,field)
-                                if dayrows is None:
-                                    dayrows = _sb_value(detail,field)
-                                if dayrows is not None:
-                                    merged[field] = dayrows
-                            candidate = dict(entry,Absentee=merged)
-                            if _sb_payroll_sick_visible_dates(candidate,merged,fr,to) is not None:
-                                entry = candidate
+                            # The verified detail replaces the list record,
+                            # so stale duplicate day arrays cannot override it.
+                            entry = detail
                 except ShiftbaseIntegrationError:
                     pass  # The parser will retain the prior value and warn.
             result.append(entry)
