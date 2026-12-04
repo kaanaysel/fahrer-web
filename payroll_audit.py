@@ -112,8 +112,10 @@ def parse_shiftbase(data, year, month):
             if datetime.strptime(head[1],"%d.%m.%Y").date()!=expected_start or datetime.strptime(head[2],"%d.%m.%Y").date()!=expected_end:
                 raise AuditError("Shiftbase-Zeitraum stimmt nicht mit der Auswahl überein.")
             name,birth = shift_name(lines[1]) if len(lines)>1 else ("","")
+            opaque = re.search(r"\s+(\d{6,})\s*(?:Die Taxizentrale)?\s*$", lines[1]) if len(lines)>1 else None
             current = {"name":name,"birth":birth,"page":no,"summary_page":None,
-                       "daily":{}, "absences":[], "issues":[], "notes":[], "totals":None}
+                       "daily":{}, "absences":[], "issues":[], "notes":[], "totals":None,
+                       "source_identity":opaque[1] if opaque else ""}
             people.append(current)
             manifest.append({"page":no,"type":"timesheet"})
             if not name or len(name.split())<2:
@@ -130,7 +132,10 @@ def parse_shiftbase(data, year, month):
                     current["daily"][day] = seconds(m[3])
                     rest = m[4]
                     # Extract every labeled absence, never count shift/ break durations.
-                    for a in ABS.finditer(rest):
+                    abs_matches=list(ABS.finditer(rest))
+                    if len(abs_matches)!=len(re.findall(r"(?:Ganzer Tag|Halber Tag)\.",rest)):
+                        current["issues"].append("Abwesenheit nicht vollständig erkannt.")
+                    for a in abs_matches:
                         label = a["label"].strip()
                         # A preceding shift fragment is not an absence label.
                         label = next((v for v in sorted(ABSENCE,key=len,reverse=True) if label==v or label.endswith(" "+v)), label)
@@ -159,7 +164,7 @@ def parse_shiftbase(data, year, month):
             footer = re.search(r"^Datum\s+(.+)$",text,re.M)
             worked = re.search(r"^Gearbeitet:\s*("+TIME+r"|-)",text,re.M)
             used = re.search(r"^gebraucht:\s*("+TIME+r"|-)",text,re.M)
-            if not footer or shift_name(footer[1])!=(current["name"],current["birth"]):
+            if not footer or shift_name(footer[1])!=(current["name"],current["birth"]) or (current["source_identity"] and not footer[1].strip().endswith(" "+current["source_identity"])):
                 current["issues"].append("Zusammenfassung nicht eindeutig zugehörig.")
             if not worked or not used or [seconds(worked[1]),seconds(used[1])]!=current["totals"]:
                 current["issues"].append("Zusammenfassung stimmt nicht mit Summenzeile überein.")
@@ -305,6 +310,8 @@ def compare(shift,datev,manual=None):
            "notes":list(s["notes"])+list(s["issues"]),"status":"REVIEW_REQUIRED","candidates":[]}
         results.append(r)
         if not p:
+            if any(a["category"] not in ("sick","vacation") for a in s["absences"]):
+                r["notes"].append("Sonstige Abwesenheit; Vergütungsanspruch separat prüfen.")
             r["candidates"]=candidates(s,[p for p in pp if p["page"] not in used])
             if not s["issues"] and not shift["issues"] and not datev["issues"] and not any(c["score"]>=75 for c in r["candidates"]):
                 r["status"]="MISSING_PAYROLL" if any(v is not None and v>0 for v in s["values"].values()) else "REVIEW_REQUIRED" if any(v is None for v in s["values"].values()) else "NO_ACTIVITY"
