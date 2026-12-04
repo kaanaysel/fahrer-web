@@ -2147,6 +2147,7 @@ def base_page(title: str, body: str, active: str = "dashboard") -> str:
         ("payroll_hours","Stunden für Lohnabrechnung",url_for("admin_months")),
         ("shiftbase", "Shiftbase-Abgleich", url_for("admin_shiftbase_abgleich")),
         ("shiftbase_payroll", "Lohnabrechnungen", url_for("admin_shiftbase_payroll")),
+        ("payroll_audit", "Lohnabrechnungsprüfung", url_for("admin_payroll_audit")),
         ("exports","Export/Backup",url_for("admin_exports")), ("cleanup","Aufräumen",url_for("admin_cleanup")), ("portal","Fahrerportal",url_for("driver_login")),
     ]
     flashes = "".join(f'<div class="flash {"ok" if c=="ok" else "err"}">{m}</div>' for c,m in get_flashed_messages(with_categories=True))
@@ -15047,6 +15048,68 @@ def _portal_payroll_private_pages(response):
     if request.endpoint in ('driver_years','driver_months_for_year','driver_month_detail','driver_payroll_pdf'):
         return _sbpay_no_cache(response)
     return response
+
+def _payroll_audit_existing_mappings(conn, source, payroll, year, month):
+    """Reuse only unambiguous, previously verified portal identities.
+    Audit assignments never modify the delivery assignments.
+    """
+    from collections import Counter
+    from payroll_audit import key
+    _sbpay_schema(conn)
+    _portal_payroll_schema(conn)
+    drivers = [dict(d) for d in conn.execute(
+        'SELECT id,name,is_disposition FROM drivers').fetchall()]
+    cloud_names = Counter(key(d['name']) for d in drivers)
+    source_names = Counter(key(p['name']) for p in source['people'])
+    published = [dict(r) for r in conn.execute(
+        'SELECT driver_id,personal_no,employee_name FROM portal_payroll_documents WHERE year=? AND month=?',
+        (year,month)).fetchall()]
+    assignments = [dict(r) for r in conn.execute(
+        '''SELECT a.driver_id,a.personal_no,a.pdf_name_key,a.cloud_name_key
+        FROM portal_payroll_assignments a JOIN shiftbase_payroll_batches b ON b.id=a.batch_id
+        WHERE b.year=? AND b.month=?''',(year,month)).fetchall()]
+    aliases = list(_sbpay_aliases(conn).values())
+    remote_map = _sb_mapping(conn)
+    result = {}
+    for person in source['people']:
+        if person.get('driver_id') is not None:
+            candidates = [d for d in drivers if int(d['id'])==person['driver_id'] and key(d['name'])==key(person['name'])]
+        else:
+            candidates = [d for d in drivers if key(d['name'])==key(person['name'])]
+            if not candidates:
+                valid_ids = {int(a['driver_id']) for a in aliases
+                    if a['remote_name_key']==_sbpay_shiftbase_name_key(person['name'])
+                    and str(remote_map.get(int(a['driver_id']),''))==str(a['shiftbase_user_id'])}
+                candidates = [d for d in drivers if int(d['id']) in valid_ids and
+                    any(int(a['driver_id'])==int(d['id']) and
+                        a['cloud_name_key']==_sbpay_norm(d['name']) and
+                        a['remote_name_key']==_sbpay_shiftbase_name_key(person['name']) for a in aliases)]
+        if len(candidates)!=1 or source_names[key(person['name'])]!=1:
+            continue
+        d=candidates[0]; did=int(d['id'])
+        if int(d['is_disposition'] or 0) or cloud_names[key(d['name'])]!=1:
+            continue
+        pairs={(str(r['personal_no']),_sbpay_norm(r['employee_name'])) for r in published if int(r['driver_id'])==did}
+        pairs.update((str(r['personal_no']),r['pdf_name_key']) for r in assignments
+            if int(r['driver_id'])==did and r['cloud_name_key']==_sbpay_norm(d['name']))
+        pairs.update((str(a['personal_no']),a['pdf_name_key']) for a in aliases
+            if int(a['driver_id'])==did and a['cloud_name_key']==_sbpay_norm(d['name'])
+            and str(remote_map.get(did,''))==str(a['shiftbase_user_id']))
+        if len(pairs)!=1:
+            continue
+        number,norm=next(iter(pairs))
+        found=[p for p in payroll['people'] if p['number']==number and _sbpay_norm(p['name'])==norm]
+        if len(found)==1:
+            result[person['page']]=found[0]['page']
+    counts=Counter(result.values())
+    return {k:v for k,v in result.items() if counts[v]==1}
+
+
+# Independent, read-only payroll audit; reuse the existing admin and PDF identity protections.
+from payroll_audit_web import register as _register_payroll_audit
+_register_payroll_audit(app, admin_login_required, base_page, db_conn,
+    _sb_csrf_token, _sb_verified_post_csrf, _sbpay_no_cache,
+    _sbpay_identity_from_page, _sbpay_document_type, _payroll_audit_existing_mappings)
 
 if __name__ == "__main__":
     ensure_paths()
