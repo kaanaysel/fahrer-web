@@ -375,14 +375,14 @@ RESULTS="""<div class="card"><h2>Prüfung {{ "%02d"|format(run.month) }}/{{run.y
 {% for r in results %}{% set sk=str(r.shift_page) %}{% set pk=str(r.pay_page) %}{% set s=sources.get(sk) %}{% set p=pays.get(pk) %}{% set review=reviews.get(str(r.shift_page or 0)+':'+str(r.pay_page or 0),{}) %}
 <tr data-good="{{'yes' if r.status in green or r.status=='NO_ACTIVITY' else 'no'}}">
 <td><strong>{{r.name or 'Unbekannter Empfänger'}}</strong><br><span class="{{'neg' if r.status in red else 'pos' if r.status in green else 'muted'}}">{{status[r.status]}}</span><br>{{r.number}}{% if review.checked %}<br>Manuell geprüft{% endif %}</td>
-{% for c in ['work','sick','vacation'] %}{% set v=(r.values|selectattr('category','equalto',c)|list|first) %}
+{% for c in ['work','sick','vacation'] %}{% set v=(r['values']|selectattr('category','equalto',c)|list|first) %}
 <td>{% if v %}{{h(v.expected)}} / {{h(v.actual)}}<br><strong class="{{'neg' if v.difference else ''}}">{{h(v.difference)}} h</strong>{% if v.days is defined and v.days is not none %}<br>{{v.days}} erfasste Tage{% endif %}{% else %}—{% endif %}</td>{% endfor %}
 <td><details><summary>Prüfdetails</summary>
 {% if r.pay_name and r.pay_name!=r.name %}<p>DATEV-Name: {{r.pay_name}}</p>{% endif %}
 {% if s %}<p>{% if s.cloud %}Cloud-Fahrer-ID {{s.driver_id}} · tatsächlich gearbeitet: {{h(s.worked)}} h{% if s.absence_pdf_page %} · Abwesenheiten PDF-Seite {{s.absence_pdf_page}}{% endif %}{% else %}Shiftbase-Seite {{s.page}} / Zusammenfassung {{s.summary_page}}{% endif %}</p>
 {% if s.absences %}<ul>{% for a in s.absences %}<li>{{a.day}}. · {{a.label}} · {{h(a.seconds)}} h · Seite {{a.page}}</li>{% endfor %}</ul>{% endif %}{% endif %}
-{% if p %}<p>DATEV PDF-Seite {{p.page}}</p><ul>{% for item in p.items %}<li>{{item.code}} {{item.description}}: {{h(item.seconds)}} h × {{m(item.rate_cents)}} = {{m(item.amount_cents)}}</li>{% endfor %}</ul>{% endif %}
-{% for v in r.values %}<p>{{labels[v.category]}}: erfasst {{h(v.recorded)}} h; Soll {{h(v.expected)}} h; Ist {{h(v.actual)}} h; Differenz {{h(v.difference)}} h; rechnerisch {{m(v.cents)}}</p>{% endfor %}
+{% if p %}<p>DATEV PDF-Seite {{p.page}}</p><ul>{% for item in p['items'] %}<li>{{item.code}} {{item.description}}: {{h(item.seconds)}} h × {{m(item.rate_cents)}} = {{m(item.amount_cents)}}</li>{% endfor %}</ul>{% endif %}
+{% for v in r['values'] %}<p>{{labels[v.category]}}: erfasst {{h(v.recorded)}} h; Soll {{h(v.expected)}} h; Ist {{h(v.actual)}} h; Differenz {{h(v.difference)}} h; rechnerisch {{m(v.cents)}}</p>{% endfor %}
 {% for n in r.notes %}<p class="muted">{{n}}</p>{% endfor %}
 {% if s and not p %}<form method="post" action="{{url_for('admin_payroll_audit_review',run_id=run.id)}}"><input type="hidden" name="csrf_token" value="{{token}}"><input type="hidden" name="revision" value="{{run.revision}}"><input type="hidden" name="action" value="map"><input type="hidden" name="source" value="{{s.page}}">
 <p>Zuordnungsvorschläge sind keine Identitätsbestätigung.</p><select name="target" required><option value="">DATEV-Empfänger wählen</option>{% for c in r.candidates %}<option value="{{c.page}}">{{c.name}} · {{c.number}} (Vorschlag {{c.score}}%)</option>{% endfor %}<optgroup label="Alle DATEV-Abrechnungen">{% for x in payroll.people %}<option value="{{x.page}}">{{x.name}} · {{x.number}}</option>{% endfor %}</optgroup></select>
