@@ -2420,15 +2420,27 @@ def admin_months():
     with db_conn() as conn:
         if request.method == "POST":
             action = request.form.get("action")
-            if action == "save_absence_driver_mapping":
+            if action == "save_absence_driver_mappings":
                 _sb_verified_post_csrf(request.form)
+                is_ajax = request.headers.get("X-Requested-With") == "XMLHttpRequest"
                 try:
-                    _sb_payroll_save_driver_mapping(conn,request.form)
+                    count = _sb_payroll_save_driver_mappings(conn,request.form)
                     conn.commit()
-                    flash("Abwesenheits-Zuordnung gespeichert. Der Monat wird neu abgeglichen.", "ok")
+                    flash(f"{count} Fahrerzuordnungen bestätigt bzw. auf automatisch zurückgesetzt. Der Monat wird neu abgeglichen.", "ok")
                 except (ValueError, ShiftbaseIntegrationError) as exc:
                     _portal_payroll_rollback(conn)
+                    if is_ajax:
+                        return jsonify({"ok":False,"error":str(exc)}),400
                     flash(str(exc), "err")
+                except Exception:
+                    _portal_payroll_rollback(conn)
+                    app.logger.warning("Bulk absence mapping save failed",exc_info=False)
+                    message = "Zuordnungen konnten nicht gespeichert werden. Es wurde keine Teiländerung übernommen. Bitte erneut versuchen."
+                    if is_ajax:
+                        return jsonify({"ok":False,"error":message}),409
+                    flash(message,"err")
+                if is_ajax:
+                    return jsonify({"ok":True,"url":url_for("admin_months",year=year,month=month)})
                 return redirect(url_for("admin_months",year=year,month=month))
             if not editable and action != "toggle_month_release":
                 flash(locked_note, "err")
@@ -2827,9 +2839,15 @@ def admin_months():
       .sb-review table{width:100%;border-collapse:collapse;min-width:0;font-size:12px}
       .sb-review th,.sb-review td{padding:7px;vertical-align:middle;text-align:left;border-bottom:1px solid #e2e8f0;white-space:normal}
       .sb-review .sb-review-scroll{max-height:350px;overflow:auto}
-      .sb-review .sb-map-form{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-      .sb-review .sb-map-form select{flex:1;min-width:150px;max-width:330px}
+      .sb-review .sb-map-form select{width:100%;min-width:150px;max-width:520px}
       .sb-review .sb-map-form button{width:auto}
+      .sb-review .sb-map-toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
+      .sb-review .sb-map-toolbar input[type=search]{width:260px;max-width:100%}
+      .sb-review .sb-map-toolbar input[type=checkbox]{width:auto}
+      .sb-review .sb-map-footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-top:12px}
+      .sb-review .sb-map-duplicate select{border:2px solid #b91c1c;background:#fff1f2}
+      .sb-review #sb-map-message{color:#991b1b;white-space:pre-line}
+      .sb-review .sb-map-form tr[hidden]{display:none}
       .sb-review .sb-problem{color:#9a3412}
       </style>
       <section class="sb-review">
@@ -2843,15 +2861,81 @@ def admin_months():
         </details>
         <details id="sb-map-editor">
           <summary>Fahrer zuordnen / ändern · {{ absence_review.verified_count }} von {{ absence_review.drivers|length }} verbunden</summary>
-          <p>Wähle die tatsächliche Person in Shiftbase. Manuelle Zuordnungen gelten dauerhaft für Krank und Urlaub in allen Monaten. Sie werden nicht automatisch durch Namensabgleiche ersetzt. Der Lohnzettelversand bleibt unverändert.</p>
-          <div class="sb-review-scroll"><table><thead><tr><th>Cloud-Fahrer</th><th>Aktuelle Zuordnung</th><th>Shiftbase-Mitarbeiter auswählen</th></tr></thead><tbody>
-          {% for d in absence_review.drivers %}<tr id="sb-map-{{d.id}}"><td><b>{{d.name}}</b></td><td>{{d.current or 'Nicht zugeordnet'}}<br><small>{{d.mode}}</small></td><td>
-            <form method="post" class="sb-map-form" onsubmit="return confirm('Zuordnung für Krank und Urlaub dauerhaft speichern? Bitte die Person sorgfältig prüfen.')">
-              <input type="hidden" name="action" value="save_absence_driver_mapping"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="month" value="{{month}}"><input type="hidden" name="csrf_token" value="{{absence_csrf}}"><input type="hidden" name="driver_id" value="{{d.id}}">
-              <select name="shiftbase_user_id" required aria-label="Shiftbase-Mitarbeiter für {{d.name}}"><option value="">Mitarbeiter auswählen</option><option value="auto">Automatische Zuordnung verwenden</option>{% for u in absence_review.users %}<option value="{{u.id}}" {% if u.id==d.uid %}selected{% endif %}>{{u.name}} ({{u.id}})</option>{% endfor %}</select>
-              <button class="small primary" type="submit">Speichern</button>
-            </form>
-          </td></tr>{% endfor %}</tbody></table></div>
+          <p>Prüfe alle vorgeschlagenen Zuordnungen, ändere bei Bedarf die Auswahl und speichere anschließend die gesamte Liste. Vorausgewählte Mitarbeiter werden dauerhaft für Krank und Urlaub bestätigt. Offene Zeilen können unverändert bleiben. Der Lohnzettelversand bleibt unverändert.</p>
+          <form method="post" class="sb-map-form" id="sb-map-bulk">
+            <input type="hidden" name="action" value="save_absence_driver_mappings"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="month" value="{{month}}"><input type="hidden" name="csrf_token" value="{{absence_csrf}}">
+            <div class="sb-map-toolbar"><input type="search" id="sb-map-search" placeholder="Fahrer suchen …" aria-label="Fahrer suchen"><label><input type="checkbox" id="sb-map-open-only"> Nur offene Zuordnungen</label><small id="sb-map-count"></small></div>
+            <div class="sb-review-scroll" style="max-height:520px"><table><thead><tr><th>Cloud-Fahrer</th><th>Aktuelle Zuordnung</th><th>Shiftbase-Mitarbeiter auswählen</th></tr></thead><tbody>
+            {% for d in absence_review.drivers %}<tr id="sb-map-{{d.id}}" data-open="{{ '1' if not d.verified else '0' }}"><td class="sb-map-name"><b>{{d.name}}</b></td><td>{{d.current or 'Nicht zugeordnet'}}<br><small>{{d.mode}}</small></td><td>
+              <select name="absence_map_{{d.id}}" aria-label="Shiftbase-Mitarbeiter für {{d.name}}">
+                <option value="keep" {% if not d.available %}selected{% endif %}>Unverändert lassen</option><option value="auto">Automatische Zuordnung verwenden</option>{% for u in absence_review.users %}<option value="{{u.id}}" {% if u.id==d.uid %}selected{% endif %}>{{u.name}} ({{u.id}})</option>{% endfor %}
+              </select>
+            </td></tr>{% endfor %}</tbody></table></div>
+            <div class="sb-map-footer"><button class="primary" type="submit" id="sb-map-submit">Alle Zuordnungen speichern</button><small>Auch ausgefilterte Zeilen werden mitgespeichert.</small></div>
+            <p id="sb-map-message" role="alert" hidden></p>
+          </form>
+          <script>
+          (function(){
+            const form=document.getElementById('sb-map-bulk');
+            if(!form)return;
+            const rows=Array.from(form.querySelectorAll('tbody tr'));
+            const search=document.getElementById('sb-map-search');
+            const onlyOpen=document.getElementById('sb-map-open-only');
+            const count=document.getElementById('sb-map-count');
+            const msg=document.getElementById('sb-map-message');
+            const submit=document.getElementById('sb-map-submit');
+            function filterRows(){
+              const q=search.value.trim().toLocaleLowerCase('de');
+              let visible=0;
+              rows.forEach(row=>{
+                const selected=row.querySelector('select').selectedOptions[0];
+                const hay=(row.cells[0].textContent+' '+row.cells[1].textContent+' '+(selected?selected.textContent:'')).toLocaleLowerCase('de');
+                row.hidden=(onlyOpen.checked&&row.dataset.open!=='1')||!hay.includes(q);
+                if(!row.hidden)visible++;
+              });
+              count.textContent=visible+' von '+rows.length+' Fahrern angezeigt';
+            }
+            function duplicates(){
+              const grouped=new Map();
+              rows.forEach(row=>{
+                row.classList.remove('sb-map-duplicate');
+                const value=row.querySelector('select').value;
+                if(!/^\\d+$/.test(value))return;
+                if(!grouped.has(value))grouped.set(value,[]);
+                grouped.get(value).push(row);
+              });
+              const errors=[];
+              grouped.forEach(group=>{
+                if(group.length<2)return;
+                group.forEach(row=>row.classList.add('sb-map-duplicate'));
+                errors.push('Doppelte Zuordnung: '+group.map(row=>row.cells[0].textContent.trim()).join(' / '));
+              });
+              msg.textContent=errors.join('\\n');
+              msg.hidden=!errors.length;
+              return errors.length>0;
+            }
+            search.addEventListener('input',filterRows);
+            onlyOpen.addEventListener('change',filterRows);
+            form.addEventListener('change',()=>{filterRows();duplicates();});
+            filterRows();duplicates();
+            form.addEventListener('submit',async event=>{
+              event.preventDefault();
+              if(duplicates()){onlyOpen.checked=false;search.value='';filterRows();return;}
+              if(!confirm('Alle ausgewählten Fahrerzuordnungen dauerhaft bestätigen und speichern?'))return;
+              submit.disabled=true;
+              try{
+                const response=await fetch(form.action,{method:'POST',body:new FormData(form),credentials:'same-origin',headers:{'X-Requested-With':'XMLHttpRequest'}});
+                const data=await response.json();
+                if(!response.ok||!data.ok)throw new Error(data.error||'Speichern fehlgeschlagen.');
+                window.location.assign(data.url);
+              }catch(error){
+                msg.textContent=error.message||'Speichern fehlgeschlagen. Bitte erneut versuchen.';
+                msg.hidden=false;
+                submit.disabled=false;
+              }
+            });
+          })();
+          </script>
         </details>
       </section>
       {% endif %}
@@ -4818,36 +4902,73 @@ def _sb_payroll_verified_drivers(drivers, all_local, mappings, users, manual=Non
     return verified
 
 
-def _sb_payroll_save_driver_mapping(conn,form):
-    raw = str(form.get('driver_id') or '')
-    uid = str(form.get('shiftbase_user_id') or '')
-    if not re.fullmatch(r'[0-9]{1,12}',raw):
-        raise ValueError('Ungültiger Cloud-Fahrer.')
-    did = int(raw)
+def _sb_payroll_save_driver_mappings(conn,form):
+    """Validate the complete proposed mapping before any changes; support swaps."""
+    from collections import defaultdict
     drivers = conn.execute('SELECT id,name FROM drivers WHERE is_active=1 AND COALESCE(is_disposition,0)=0').fetchall()
-    if did not in {int(d['id']) for d in drivers}:
-        raise ValueError('Cloud-Fahrer nicht verfügbar.')
-    manual = _sb_payroll_driver_map(conn)
-    if uid == 'auto':
-        conn.execute('DELETE FROM shiftbase_absence_driver_map WHERE driver_id=?',(did,))
-        audit(conn,'absence_driver_mapping_reset',str(did))
-        return
-    if not re.fullmatch(r'[0-9]{1,20}',uid):
-        raise ValueError('Bitte einen Shiftbase-Mitarbeiter auswählen.')
+    active = {int(row['id']):str(row['name']) for row in drivers}
+    selections = {}
+    for key in form:
+        if not key.startswith('absence_map_'):
+            continue
+        suffix = key[len('absence_map_'):]
+        if not re.fullmatch(r'[0-9]{1,12}',suffix) or int(suffix) not in active or len(form.getlist(key)) != 1:
+            raise ValueError('Fahrerliste hat sich geändert. Bitte Seite neu laden.')
+        did = int(suffix)
+        if did in selections:
+            raise ValueError('Fahrer wurde mehrfach übermittelt.')
+        selections[did] = str(form.get(key) or '')
+    if set(selections) != set(active):
+        raise ValueError('Fahrerliste ist nicht mehr vollständig. Bitte Seite neu laden.')
     users = _shiftbase_get_all('users')
     directory = _sb_payroll_directory(users)
-    if uid not in directory:
-        raise ValueError('Shiftbase-Mitarbeiter nicht eindeutig verfügbar. Bitte neu laden.')
-    if any(other!=did and remote==uid for other,remote in manual.items()):
-        raise ValueError('Dieser Shiftbase-Mitarbeiter ist bereits manuell einem anderen Cloud-Fahrer zugeordnet. Bitte zuerst dort ändern.')
-    mappings = _sb_mapping(conn)
+    manual = _sb_payroll_driver_map(conn)
+    if hasattr(conn,'raw_conn'):
+        # Serialize writes to this mapping table on PostgreSQL. Re-read after
+        # obtaining the lock; SQLite serializes the write transaction itself.
+        conn.execute('LOCK TABLE shiftbase_absence_driver_map IN SHARE ROW EXCLUSIVE MODE')
+        manual = _sb_payroll_driver_map(conn)
+    proposed = dict(manual)
+    for did,uid in selections.items():
+        if uid == 'keep':
+            continue
+        if uid == 'auto':
+            proposed.pop(did,None)
+            continue
+        if not re.fullmatch(r'[0-9]{1,20}',uid) or uid not in directory:
+            raise ValueError(f'{active[did]}: Shiftbase-Mitarbeiter nicht eindeutig verfügbar.')
+        proposed[did] = uid
     all_local = conn.execute('SELECT id,name FROM drivers').fetchall()
-    effective = _sb_payroll_verified_drivers(drivers,all_local,mappings,users,manual)
-    if any(other!=did and remote==uid for other,remote in effective.items()):
-        raise ValueError('Dieser Shiftbase-Mitarbeiter ist bereits eindeutig einem anderen Cloud-Fahrer zugeordnet. Bitte diese Zuordnung zuerst ändern.')
-    conn.execute("""INSERT INTO shiftbase_absence_driver_map(driver_id,shiftbase_user_id,updated_at)
-        VALUES(?,?,?) ON CONFLICT(driver_id) DO UPDATE SET shiftbase_user_id=excluded.shiftbase_user_id,updated_at=excluded.updated_at""",(did,uid,now_iso()))
-    audit(conn,'absence_driver_mapping_save',f'{did} -> {uid}')
+    local_names = {int(row['id']):str(row['name']) for row in all_local}
+    duplicates = defaultdict(list)
+    for did,uid in proposed.items():
+        duplicates[uid].append(did)
+    errors = []
+    for uid,ids in duplicates.items():
+        if len(ids)>1:
+            errors.append(f"{directory.get(uid,uid)}: "+' / '.join(local_names.get(did,f'Cloud-ID {did}') for did in ids))
+    if errors:
+        raise ValueError('Doppelte Zuordnung: '+'; '.join(errors)+'. Nichts gespeichert.')
+    mappings = _sb_mapping(conn)
+    # A saved override must not silently take a previously verified identity
+    # away from another driver whose selection is "keep" or "auto".
+    before = _sb_payroll_verified_drivers(drivers,all_local,mappings,users,manual)
+    after = _sb_payroll_verified_drivers(drivers,all_local,mappings,users,proposed)
+    owners = {uid:did for did,uid in proposed.items()}
+    for did,uid in before.items():
+        if did not in after and selections[did] in ('keep','auto') and uid in owners and owners[uid]!=did:
+            raise ValueError(f'{active[did]} und {local_names.get(owners[uid],str(owners[uid]))}: dieselbe Shiftbase-ID. Bitte beide Zuordnungen prüfen. Nichts gespeichert.')
+    changed = {did for did in set(manual)|set(proposed) if manual.get(did)!=proposed.get(did)}
+    # Delete changed rows first, then insert, so two drivers may exchange IDs
+    # in a single transaction without violating the UNIQUE constraint.
+    for did in sorted(changed):
+        conn.execute('DELETE FROM shiftbase_absence_driver_map WHERE driver_id=?',(did,))
+    for did in sorted(changed):
+        if did in proposed:
+            conn.execute('INSERT INTO shiftbase_absence_driver_map(driver_id,shiftbase_user_id,updated_at) VALUES(?,?,?)',(did,proposed[did],now_iso()))
+    count = sum(uid!='keep' for uid in selections.values())
+    audit(conn,'absence_driver_mappings_save',f'{count} bestätigt, {len(changed)} geändert')
+    return count
 
 
 def _sb_payroll_review(drivers,users,verified,mappings,manual,issues):
@@ -4859,7 +4980,7 @@ def _sb_payroll_review(drivers,users,verified,mappings,manual,issues):
         uid = verified.get(did) or manual.get(did) or mappings.get(did) or ''
         mode = 'Manuell gespeichert' if did in manual else ('Automatisch' if did in verified else 'Offen')
         current = directory.get(uid, f'ID {uid} nicht verfügbar' if uid else '')
-        rows.append({'id':did,'name':name,'uid':uid,'current':current,'mode':mode})
+        rows.append({'id':did,'name':name,'uid':uid,'current':current,'mode':mode,'available':uid in directory,'verified':did in verified})
         if did not in verified:
             reason = ('Gespeicherte manuelle ID ist nicht eindeutig verfügbar.' if did in manual else
                       'Vorhandene Verknüpfung nicht eindeutig bestätigt.' if uid else 'Kein eindeutiger Namens-/ID-Abgleich.')
