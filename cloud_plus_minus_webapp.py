@@ -2924,7 +2924,7 @@ def admin_months():
               if(!confirm('Alle ausgewählten Fahrerzuordnungen dauerhaft bestätigen und speichern?'))return;
               submit.disabled=true;
               try{
-                const response=await fetch(form.action,{method:'POST',body:new FormData(form),credentials:'same-origin',headers:{'X-Requested-With':'XMLHttpRequest'}});
+                const response=await fetch(window.location.href,{method:'POST',body:new FormData(form),credentials:'same-origin',headers:{'X-Requested-With':'XMLHttpRequest'}});
                 const data=await response.json();
                 if(!response.ok||!data.ok)throw new Error(data.error||'Speichern fehlgeschlagen.');
                 window.location.assign(data.url);
