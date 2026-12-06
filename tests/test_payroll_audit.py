@@ -255,6 +255,37 @@ class ExistingAppTests(unittest.TestCase):
                     self.assertEqual(saved.status_code,302)
                     with module.db_conn() as conn:
                         self.assertEqual(module._sb_mapping(conn).get(did),"123456789")
+                # A historical spelling must never block a corrected current identity.
+                batch_id="a"*32
+                with module.db_conn() as conn:
+                    module._sbpay_schema(conn)
+                    module._portal_payroll_schema(conn)
+                    now=module.now_iso()
+                    conn.execute("INSERT INTO shiftbase_payroll_batches(id,year,month,page_count,source_sha256,created_at) VALUES(?,?,?,?,?,?)",
+                                 (batch_id,2026,2,1,"synthetic-current",now))
+                    conn.execute("""INSERT INTO shiftbase_payroll_pages(batch_id,page_no,employee_name,personal_no,source_pages,file_pages,relative_path,page_sha256)
+                                    VALUES(?,?,?,?,?,?,?,?)""",
+                                 (batch_id,1,"Test Person","00001","[1]",1,"synthetic","synthetic-hash"))
+                    conn.execute("""INSERT INTO portal_payroll_assignments(batch_id,page_no,driver_id,cloud_name_key,pdf_name_key,personal_no,page_sha256,confirmed_at)
+                                    VALUES(?,?,?,?,?,?,?,?)""",
+                                 ("b"*32,1,did,"test person","test old person","00001","old-hash",now))
+                    conn.commit()
+                with patch.object(module, "_shiftbase_config", return_value={"mock_dir":True}), \
+                     patch.object(module, "_portal_payroll_verified_content", return_value=b"synthetic"):
+                    saved=client.post(mapping_url,data={"csrf_token":"synthetic-csrf","batch_id":batch_id,f"pdf_{did}":"1"})
+                    self.assertEqual(saved.status_code,302)
+                    with module.db_conn() as conn:
+                        self.assertEqual(module._employee_pdf_identities(conn)[did]["pdf_name_key"],"test person")
+                        self.assertEqual(conn.execute("SELECT pdf_name_key FROM portal_payroll_assignments WHERE batch_id=?",("b"*32,)).fetchone()["pdf_name_key"],"test old person")
+                        batch,rows=module._sbpay_batch_data(conn,batch_id)
+                        self.assertEqual(module._portal_payroll_match(conn,batch,rows)[0]["status"],"ready")
+                        # A conflicting stale page assignment must not take precedence.
+                        conn.execute("""INSERT INTO portal_payroll_assignments(batch_id,page_no,driver_id,cloud_name_key,pdf_name_key,personal_no,page_sha256,confirmed_at)
+                                        VALUES(?,?,?,?,?,?,?,?)""",
+                                     (batch_id,1,did,"test person","test old person","00001","old-hash",module.now_iso()))
+                        self.assertEqual(module._portal_payroll_match(conn,batch,rows)[0]["status"],"ready")
+                        self.assertEqual(module._payroll_audit_existing_mappings(conn,source(),payroll(),2026,2),{1:1})
+                        conn.commit()
                 for mode in ("pdf","cloud"):
                     result=client.post(home,data={"csrf_token":"synthetic-csrf","year":"2026","month":"2","mode":mode,
                         "shiftbase_pdf":(BytesIO(sample_shift()),"shift.pdf"),

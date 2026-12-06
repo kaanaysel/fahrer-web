@@ -14737,7 +14737,15 @@ def _portal_payroll_match(conn, batch, rows):
         r.update(target=None,status='blocked',reason='Kein eindeutiger Cloud-Fahrer',candidates=[])
         exact = [d for d in drivers if _sbpay_norm(d['name'])==key]
         a=assignments.get(no); legacy=old_aliases.get((num,key)); selected=None
-        if a:
+        if num in central_numbers:
+            entry=central_numbers[num]
+            d=people.get(int(entry['driver_id']))
+            if (d and entry['pdf_name_key']==key and entry['cloud_name_key']==_sbpay_norm(d['name'])
+                    and (not exact or (len(exact)==1 and exact[0]['id']==d['id']))):
+                selected=d
+            else:
+                r['reason']='Zentrale DATEV-Zuordnung widersprüchlich – prüfen'
+        elif a:
             d=people.get(int(a['driver_id']))
             if (d and a['cloud_name_key']==_sbpay_norm(d['name']) and a['pdf_name_key']==key and
                     a['personal_no']==num and a['page_sha256']==r['page_sha256'] and
@@ -14749,14 +14757,6 @@ def _portal_payroll_match(conn, batch, rows):
             if d and legacy['cloud_name_key']==_sbpay_norm(d['name']) and (not exact or (len(exact)==1 and exact[0]['id']==d['id'])):
                 selected=d
             else: r['reason']='Frühere Namenszuordnung widersprüchlich – prüfen'
-        elif num in central_numbers:
-            entry=central_numbers[num]
-            d=people.get(int(entry['driver_id']))
-            if (d and entry['pdf_name_key']==key and entry['cloud_name_key']==_sbpay_norm(d['name'])
-                    and (not exact or (len(exact)==1 and exact[0]['id']==d['id']))):
-                selected=d
-            else:
-                r['reason']='Zentrale DATEV-Zuordnung widersprüchlich – prüfen'
         elif len(exact)==1:
             selected=exact[0]
         if selected:
@@ -15011,7 +15011,16 @@ def _payroll_audit_existing_mappings(conn, source, payroll, year, month):
             and str(remote_map.get(did,''))==str(a['shiftbase_user_id']))
         entry=central.get(did)
         if entry and entry['cloud_name_key']==_sbpay_norm(d['name']):
-            pairs.add((entry['personal_no'],entry['pdf_name_key']))
+            # The central mapping is the active identity, not an additional
+            # competing historical spelling. Prefer it when present in this PDF.
+            current=(entry['personal_no'],entry['pdf_name_key'])
+            if any(p['number']==current[0] and _sbpay_norm(p['name'])==current[1] for p in payroll['people']):
+                pairs={current}
+            else:
+                # For older periods retain only period-specific documented evidence.
+                pairs={(str(r['personal_no']),_sbpay_norm(r['employee_name'])) for r in published if int(r['driver_id'])==did}
+                pairs.update((str(r['personal_no']),r['pdf_name_key']) for r in assignments
+                    if int(r['driver_id'])==did and r['cloud_name_key']==_sbpay_norm(d['name']))
         if len(pairs)!=1:
             continue
         number,norm=next(iter(pairs))
@@ -15091,29 +15100,35 @@ def admin_employee_mapping():
                     r=next((x for x in matched if int(x['page_no'])==no),None)
                     if not r or (not any(int(x['id'])==did for x in r['candidates']) and
                             not (r['target'] and int(r['target']['id'])==did and r['status'] in ('ready','sent'))):
-                        raise ValueError('PDF und Fahrer sind nicht eindeutig zuordenbar.')
+                        raise ValueError(f"{d['name']}: PDF und Fahrer sind nicht eindeutig zuordenbar.")
                     num=str(r['personal_no']); norm=_sbpay_norm(r['employee_name'])
                     if (not norm or not re.fullmatch(r'[0-9]{1,20}',num) or
                             sum(str(x['personal_no'])==num for x in matched)!=1 or
                             sum(_sbpay_norm(x['employee_name'])==norm for x in matched)!=1 or
                             any(x['page_no']!=no and x['target'] and int(x['target']['id'])==did for x in matched)):
-                        raise ValueError('Name, Personalnummer oder Fahrer mehrfach vorhanden.')
-                    _portal_payroll_verified_content(batch,r)
+                        raise ValueError(f"{d['name']}: Name, Personalnummer oder Fahrer mehrfach vorhanden.")
+                    try:
+                        _portal_payroll_verified_content(batch,r)
+                    except (ValueError, OSError) as exc:
+                        raise ValueError(f"{d['name']}: PDF konnte nicht sicher gelesen werden: {exc}") from exc
                     identities=_employee_pdf_identities(conn)
-                    # Never overwrite an existing confirmed identity implicitly.
-                    if any((i==did or a['personal_no']==num or a['pdf_name_key']==norm) and
-                           (i!=did or a['personal_no']!=num or a['pdf_name_key']!=norm or
-                            a['cloud_name_key']!=_sbpay_norm(d['name'])) for i,a in identities.items()):
-                        raise ValueError('Widerspruch zu einer bereits zentral bestätigten Identität.')
-                    historical=[dict(x) for x in conn.execute('''SELECT driver_id,personal_no,pdf_name_key FROM portal_payroll_assignments
-                        WHERE driver_id=? OR personal_no=?''',(did,num)).fetchall()]
-                    historical += [dict(driver_id=x['driver_id'],personal_no=x['personal_no'],pdf_name_key=_sbpay_norm(x['employee_name']))
-                        for x in conn.execute('SELECT driver_id,personal_no,employee_name FROM portal_payroll_documents WHERE driver_id=? OR personal_no=?',(did,num)).fetchall()]
-                    historical += [a for a in _sbpay_aliases(conn).values() if int(a['driver_id'])==did or a['personal_no']==num]
-                    if any(int(a['driver_id'])!=did or str(a['personal_no'])!=num or a['pdf_name_key']!=norm for a in historical):
-                        raise ValueError('Frühere bestätigte PDF-Identität widerspricht der Auswahl. Keine Änderung.')
+                    # The administrator's current explicit selection supersedes
+                    # older spellings/numbers for this SAME driver. History is
+                    # evidence, not an immutable lock on future corrections.
+                    if any(i!=did and (a['personal_no']==num or a['pdf_name_key']==norm)
+                           for i,a in identities.items()):
+                        raise ValueError(f"{d['name']}: DATEV-Name oder Personalnummer ist bereits einem anderen Fahrer zentral zugeordnet.")
+                    historical_owners={int(x['driver_id']) for x in conn.execute(
+                        'SELECT driver_id FROM portal_payroll_documents WHERE personal_no=? AND driver_id<>?',
+                        (num,did)).fetchall()}
+                    # An actual historical recipient conflict still requires
+                    # investigation; do not silently transfer confidential PDFs.
+                    if historical_owners:
+                        raise ValueError(f"{d['name']}: Personalnummer gehört in bereits veröffentlichten Abrechnungen zu einem anderen Fahrer.")
                     conn.execute('''INSERT INTO employee_pdf_identities(driver_id,personal_no,pdf_name_key,pdf_name,cloud_name_key,confirmed_at)
-                        VALUES(?,?,?,?,?,?) ON CONFLICT(driver_id) DO NOTHING''',
+                        VALUES(?,?,?,?,?,?) ON CONFLICT(driver_id) DO UPDATE SET
+                        personal_no=excluded.personal_no,pdf_name_key=excluded.pdf_name_key,
+                        pdf_name=excluded.pdf_name,cloud_name_key=excluded.cloud_name_key,confirmed_at=excluded.confirmed_at''',
                         (did,num,norm,r['employee_name'],_sbpay_norm(d['name']),now_iso()))
                     audit(conn,'central_datev_mapping',f'driver {did}')
                 for did in changed:
@@ -15174,8 +15189,9 @@ def admin_employee_mapping():
         did=int(d['id'])
         if did in identities:
             continue
-        found=[r for r in options.get(did,[]) if r['status'] in ('ready','sent') and r['target']
-               and int(r['target']['id'])==did and _sbpay_norm(r['employee_name'])==_sbpay_norm(d['name'])]
+        found=[r for r in options.get(did,[]) if _sbpay_norm(r['employee_name'])==_sbpay_norm(d['name'])
+               and (r['status'] in ('ready','sent') and r['target'] and int(r['target']['id'])==did
+                    or r['status']=='blocked' and any(int(x['id'])==did for x in r['candidates']))]
         if len(found)==1:
             pdf_suggestions[did]=found[0]['page_no']
     body=render_template_string("""
@@ -15203,8 +15219,9 @@ def admin_employee_mapping():
     {% for id,name in directory|dictsort(by='value') %}<option value="{{id}}" {% if not conflict and id==(uid or suggested) %}selected{% endif %}>{{name}} ({{id}})</option>{% endfor %}</select>
     {% else %}{{uid or '— Nicht zugeordnet —'}}{% endif %}
     {% if conflict %}<small class="neg">Krank/Urlaub bisher: {{directory.get(old,old)}} ({{old}})</small>{% elif suggested %}<small class="muted">Vorschlag</small>{% endif %}</td>
-    <td>{% if a %}<strong>{{a.pdf_name}}</strong> <small>Pers.-Nr. {{a.personal_no}}</small>
-    {% elif options.get(d.id) %}<select name="pdf_{{d.id}}" aria-label="DATEV für {{d.name}}" data-original=""><option value="">— Nicht zugeordnet —</option>{% for r in options[d.id] %}<option value="{{r.page_no}}" {% if r.page_no==pdf_suggestions.get(d.id) %}selected{% endif %}>{{r.employee_name}} ({{r.personal_no}})</option>{% endfor %}</select>
+    <td>{% if options.get(d.id) %}{% set ns=namespace(current='') %}{% if a %}{% for r in options[d.id] %}{% if r.personal_no==a.personal_no and r.employee_name==a.pdf_name %}{% set ns.current=r.page_no %}{% endif %}{% endfor %}{% endif %}
+    <select name="pdf_{{d.id}}" aria-label="DATEV für {{d.name}}" data-original="{{ns.current}}"><option value="">{% if a %}Unverändert: {{a.pdf_name}} ({{a.personal_no}}){% else %}— Nicht zugeordnet —{% endif %}</option>{% for r in options[d.id] %}<option value="{{r.page_no}}" {% if (a and r.page_no==ns.current) or (not a and r.page_no==pdf_suggestions.get(d.id)) %}selected{% endif %}>{{r.employee_name}} ({{r.personal_no}})</option>{% endfor %}</select>
+    {% elif a %}<strong>{{a.pdf_name}}</strong> <small>Pers.-Nr. {{a.personal_no}}</small>
     {% else %}<span class="muted">Keine passende PDF im Import</span>{% endif %}</td></tr>
     {% endfor %}</tbody></table></div>
     <div class="central-save"><span id="central-map-count" role="status">Alle ausgewählten Zuordnungen werden gemeinsam gespeichert.</span><button class="primary" type="submit" id="central-map-submit">Alle Zuordnungen speichern</button></div>
