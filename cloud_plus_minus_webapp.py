@@ -15043,34 +15043,51 @@ def admin_employee_mapping():
     if request.method=='POST':
         _sb_verified_post_csrf(request.form)
         try:
-            did=int(request.form.get('driver_id',''))
+            def selections(prefix):
+                result={}
+                for field in request.form:
+                    if not field.startswith(prefix):
+                        continue
+                    suffix=field[len(prefix):]
+                    if not re.fullmatch(r'[0-9]{1,12}',suffix) or len(request.form.getlist(field))!=1:
+                        raise ValueError('Ungültige Mitarbeiterauswahl. Bitte Seite neu laden.')
+                    result[int(suffix)]=request.form[field].strip()
+                if len(result)>1000:
+                    raise ValueError('Zu viele Mitarbeiter in einer Anfrage.')
+                return result
+            sb={did:uid for did,uid in selections('sb_').items() if uid}
+            pdfs={did:no for did,no in selections('pdf_').items() if no}
             with db_conn() as conn:
-                d=_portal_payroll_driver(conn,did)
-                if not d or request.form.get('confirm')!='yes':
-                    raise ValueError('Bitte Fahreridentität ausdrücklich bestätigen.')
-                action=request.form.get('action')
-                if action=='shiftbase':
-                    uid=request.form.get('shiftbase_id','').strip()
-                    existing=_sb_mapping(conn)
-                    legacy=_sb_payroll_driver_map(conn)
-                    proposed=dict(existing)
-                    if uid:
-                        if any(other!=did and remote==uid for other,remote in legacy.items()):
-                            raise ValueError('Diese Shiftbase-ID ist noch einem anderen Fahrer für Krank/Urlaub zugeordnet.')
-                        proposed[did]=uid
-                    else:
-                        proposed.pop(did,None)
-                    _sb_verify_mapping_updates(conn,{did:uid},proposed)
-                    conn.execute('DELETE FROM shiftbase_driver_map WHERE driver_id=?',(did,))
-                    if uid:
-                        conn.execute('INSERT INTO shiftbase_driver_map(driver_id,shiftbase_user_id,updated_at) VALUES(?,?,?)',(did,uid,now_iso()))
-                    # Explicit central confirmation replaces only this driver's old override.
-                    conn.execute('DELETE FROM shiftbase_absence_driver_map WHERE driver_id=?',(did,))
-                    audit(conn,'central_shiftbase_mapping',f'driver {did}')
-                elif action=='pdf':
+                if not hasattr(conn,'raw_conn'):
+                    conn.execute('BEGIN IMMEDIATE')
+                _sbpay_schema(conn)
+                _portal_payroll_schema(conn)
+                _employee_pdf_identities(conn)
+                _sb_mapping(conn)
+                _sb_payroll_driver_map(conn)
+                if hasattr(conn,'raw_conn'):
+                    conn.execute('LOCK TABLE shiftbase_driver_map, shiftbase_absence_driver_map, employee_pdf_identities IN SHARE ROW EXCLUSIVE MODE')
+                active={int(d['id']):dict(d) for d in conn.execute(
+                    'SELECT id,name FROM drivers WHERE is_active=1 AND COALESCE(is_disposition,0)=0').fetchall()}
+                if not (set(sb)|set(pdfs)).issubset(active):
+                    raise ValueError('Mitarbeiterliste hat sich geändert. Bitte Seite neu laden.')
+                existing=_sb_mapping(conn)
+                legacy=_sb_payroll_driver_map(conn)
+                changed={did:uid for did,uid in sb.items() if existing.get(did)!=uid or (did in legacy and legacy[did]!=uid)}
+                proposed=dict(existing)
+                proposed.update(changed)
+                if any(other!=did and remote==uid for did,uid in changed.items()
+                       for other,remote in legacy.items() if other not in changed):
+                    raise ValueError('Eine Shiftbase-ID ist noch einem anderen Fahrer für Krank/Urlaub zugeordnet.')
+                _sb_verify_mapping_updates(conn,changed,proposed)
+                if len(set(pdfs.values()))!=len(pdfs):
+                    raise ValueError('Dieselbe DATEV-PDF wurde mehrfach ausgewählt.')
+                if pdfs:
                     batch,rows=_sbpay_batch_data(conn,batch_id)
                     matched=_portal_payroll_match(conn,batch,rows)
-                    no=int(request.form.get('page_no',''))
+                for did,page_no in pdfs.items():
+                    d=active[did]
+                    no=int(page_no)
                     r=next((x for x in matched if int(x['page_no'])==no),None)
                     if not r or (not any(int(x['id'])==did for x in r['candidates']) and
                             not (r['target'] and int(r['target']['id'])==did and r['status'] in ('ready','sent'))):
@@ -15099,15 +15116,19 @@ def admin_employee_mapping():
                         VALUES(?,?,?,?,?,?) ON CONFLICT(driver_id) DO NOTHING''',
                         (did,num,norm,r['employee_name'],_sbpay_norm(d['name']),now_iso()))
                     audit(conn,'central_datev_mapping',f'driver {did}')
-                else:
-                    raise ValueError('Ungültige Aktion.')
+                for did in changed:
+                    conn.execute('DELETE FROM shiftbase_driver_map WHERE driver_id=?',(did,))
+                for did,uid in changed.items():
+                    conn.execute('INSERT INTO shiftbase_driver_map(driver_id,shiftbase_user_id,updated_at) VALUES(?,?,?)',(did,uid,now_iso()))
+                    conn.execute('DELETE FROM shiftbase_absence_driver_map WHERE driver_id=?',(did,))
+                    audit(conn,'central_shiftbase_mapping',f'driver {did}')
                 conn.commit()
-            flash('Mitarbeiterzuordnung gespeichert. Keine Abrechnung veröffentlicht.','ok')
+            flash(f'{len(changed)} Shiftbase- und {len(pdfs)} DATEV-Zuordnungen gespeichert. Keine Abrechnung veröffentlicht.','ok')
         except (ValueError,TypeError,ShiftbaseIntegrationError) as exc:
             flash('Keine Zuordnung gespeichert: '+str(exc),'err')
         except Exception:
             app.logger.warning('Central employee mapping save failed',exc_info=False)
-            flash('Zuordnung konnte nicht sicher gespeichert werden.','err')
+            flash('Zuordnungen konnten nicht sicher gespeichert werden. Keine Teiländerung übernommen.','err')
         return redirect(url_for('admin_employee_mapping',batch_id=batch_id))
     with db_conn() as conn:
         _sbpay_schema(conn)
@@ -15135,29 +15156,63 @@ def admin_employee_mapping():
             directory=_sb_payroll_directory(_shiftbase_get_all('users'))
     except ShiftbaseIntegrationError:
         pass
+    # Suggest only unique exact names, never a similar name automatically.
+    remote_names=Counter(_sbpay_shiftbase_name_key(name) for name in directory.values())
+    cloud_names=Counter(_sbpay_norm(d['name']) for d in drivers)
+    reserved=set(mapped.values())|set(legacy.values())
+    suggestions={}
+    for d in drivers:
+        did=int(d['id'])
+        norm=_sbpay_norm(d['name'])
+        if did in mapped or did in legacy or not norm or cloud_names[norm]!=1 or remote_names[norm]!=1:
+            continue
+        found=[uid for uid,name in directory.items() if _sbpay_shiftbase_name_key(name)==norm and uid not in reserved]
+        if len(found)==1:
+            suggestions[did]=found[0]
+    pdf_suggestions={}
+    for d in drivers:
+        did=int(d['id'])
+        if did in identities:
+            continue
+        found=[r for r in options.get(did,[]) if r['status'] in ('ready','sent') and r['target']
+               and int(r['target']['id'])==did and _sbpay_norm(r['employee_name'])==_sbpay_norm(d['name'])]
+        if len(found)==1:
+            pdf_suggestions[did]=found[0]['page_no']
     body=render_template_string("""
+    <style>
+    .central-toolbar{display:flex;flex-wrap:wrap;gap:12px;align-items:end;margin:12px 0}
+    .central-toolbar label{flex:1;min-width:170px}.central-toolbar button,.central-toolbar .btn{width:auto}
+    #central-map-table{min-width:650px;table-layout:fixed}#central-map-table td{padding:9px 12px;vertical-align:middle}
+    #central-map-table th:first-child{width:26%}#central-map-table select{width:100%;margin:0}
+    #central-map-table small{display:block;margin-top:3px}#central-map-table tr[hidden]{display:none}
+    .central-save{position:sticky;bottom:0;z-index:5;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px;background:#fff;border-top:1px solid #d5dce5}
+    .central-save button{width:auto}.central-save [role=status]{font-size:.9em}
+    </style>
     <div class="card"><h2>Mitarbeiterzuordnung</h2>
-    <p>Ein Mitarbeiter in unserer Cloud – die passende Shiftbase-ID und der Name samt Personalnummer auf der DATEV-Abrechnung. Hier bestätigen und für künftige Importe und Prüfungen wiederverwenden. Keine Veröffentlichung und kein Schreibzugriff auf Shiftbase.</p>
-    <p>Vorhandene Zuordnungen bleiben bestehen. Abweichende ältere Krank-/Urlaub-Zuordnungen werden angezeigt und erst durch eine neue, live geprüfte Bestätigung ersetzt. DATEV-Zuordnungen werden nur anhand einer eingelesenen Original-PDF und nach Identitätsbestätigung gespeichert.</p>
-    <form method="get" class="actions"><label>DATEV-Import auswählen <select name="batch_id">{% for b in batches %}<option value="{{b.id}}" {% if b.id==batch_id %}selected{% endif %}>{{'%02d'|format(b.month)}}/{{b.year}}</option>{% endfor %}</select></label><button type="submit">Import anzeigen</button><a class="btn" href="{{url_for('admin_shiftbase_payroll')}}">Neue PDF importieren</a></form>
-    {% if not directory %}<p class="muted">Shiftbase-Liste nicht verfügbar. Bestehende IDs bleiben unverändert; DATEV kann unabhängig bestätigt werden.</p>{% endif %}
-    <label>Mitarbeiter suchen <input id="central-map-search" type="search" placeholder="Name, Shiftbase-ID oder Personalnummer"></label>
-    <div class="table-wrap"><table id="central-map-table" style="min-width:860px"><thead><tr><th>Unsere Software (Cloud)</th><th>Shiftbase</th><th>DATEV – Name auf der Lohnabrechnung</th></tr></thead><tbody>
-    {% for d in drivers %}{% set a=identities.get(d.id) %}{% set uid=mapped.get(d.id,'') %}{% set old=legacy.get(d.id,'') %}
-    <tr><td><strong>{{d.name}}</strong><br><small>Cloud-ID {{d.id}}</small></td>
-    <td>{% if uid %}{{directory.get(uid,uid)}} · ID {{uid}}{% else %}Noch nicht zentral zugeordnet{% endif %}
-    {% if old and old!=uid %}<p class="neg">Bisher nur Krank/Urlaub: {{directory.get(old,old)}} ({{old}})</p>{% endif %}
-    {% if directory %}<form method="post"><input type="hidden" name="csrf_token" value="{{token}}"><input type="hidden" name="driver_id" value="{{d.id}}"><input type="hidden" name="batch_id" value="{{batch_id}}"><input type="hidden" name="action" value="shiftbase">
-    <select name="shiftbase_id" required><option value="">Shiftbase auswählen</option>{% for id,name in directory|dictsort(by='value') %}<option value="{{id}}" {% if id==(uid or old) %}selected{% endif %}>{{name}} ({{id}})</option>{% endfor %}</select>
-    <label><input type="checkbox" style="width:auto" name="confirm" value="yes" required> Identität bestätigt</label><button class="btn small" type="submit">Shiftbase speichern</button></form>{% endif %}</td>
-    <td>{% if a %}<strong>{{a.pdf_name}}</strong> · Pers.-Nr. {{a.personal_no}}<br><small>Dauerhaft bestätigt</small>{% else %}<span class="muted">Noch nicht dauerhaft bestätigt</span>{% endif %}
-    {% if options.get(d.id) and not a %}<form method="post"><input type="hidden" name="csrf_token" value="{{token}}"><input type="hidden" name="driver_id" value="{{d.id}}"><input type="hidden" name="batch_id" value="{{batch_id}}"><input type="hidden" name="action" value="pdf">
-    <select name="page_no" required><option value="">DATEV-PDF auswählen</option>{% for r in options[d.id] %}<option value="{{r.page_no}}">{{r.employee_name}} · {{r.personal_no}}</option>{% endfor %}</select>
-    {% for r in options[d.id] %}<a href="{{url_for('admin_shiftbase_payroll_pdf',batch_id=batch_id,page_no=r.page_no)}}" target="_blank" rel="noopener noreferrer">PDF {{r.page_no}} ansehen</a> {% endfor %}
-    <label><input type="checkbox" style="width:auto" name="confirm" value="yes" required> PDF, Personalnummer und Identität geprüft</label><button class="btn small" type="submit">DATEV speichern</button></form>{% endif %}</td></tr>
-    {% endfor %}</tbody></table></div></div>
-    <script>(()=>{const s=document.getElementById('central-map-search');s.addEventListener('input',()=>{const q=s.value.toLocaleLowerCase('de');document.querySelectorAll('#central-map-table tbody tr').forEach(r=>{r.hidden=!r.cells[0].textContent.toLocaleLowerCase('de').includes(q)&&!Array.from(r.cells).slice(1).some(cell=>Array.from(cell.childNodes).filter(n=>n.nodeName!=='FORM').map(n=>n.textContent).join(' ').toLocaleLowerCase('de').includes(q));});});})();</script>
-    """,drivers=drivers,mapped=mapped,legacy=legacy,directory=directory,identities=identities,options=options,batches=batches,batch_id=batch_id,token=_sb_csrf_token())
+    <p>Shiftbase und DATEV pro Fahrer auswählen und alles gemeinsam speichern. Eindeutige Namensübereinstimmungen sind vorausgewählt.</p>
+    <form method="get" class="central-toolbar"><label>DATEV-Import <select name="batch_id" onchange="this.form.submit()">{% for b in batches %}<option value="{{b.id}}" {% if b.id==batch_id %}selected{% endif %}>{{'%02d'|format(b.month)}}/{{b.year}}</option>{% endfor %}</select></label><a class="btn small" href="{{url_for('admin_shiftbase_payroll')}}">Neue PDF importieren</a></form>
+    {% if not directory %}<p class="muted">Shiftbase-Liste nicht verfügbar. Bestehende IDs bleiben unverändert.</p>{% endif %}
+    <div class="central-toolbar"><label>Suche <input id="central-map-search" type="search" placeholder="Mitarbeiter oder Personalnummer"></label>
+    <label style="flex:0;white-space:nowrap;display:flex;align-items:center;gap:8px"><input id="central-map-open" type="checkbox" style="width:auto"> Nur offene Zuordnungen</label></div>
+    <form method="post" id="central-map-form"><input type="hidden" name="csrf_token" value="{{token}}"><input type="hidden" name="batch_id" value="{{batch_id}}">
+    <div class="table-wrap"><table id="central-map-table"><thead><tr><th>Unsere Software</th><th>Shiftbase</th><th>DATEV-Abrechnung</th></tr></thead><tbody>
+    {% for d in drivers %}{% set a=identities.get(d.id) %}{% set uid=mapped.get(d.id,'') %}{% set old=legacy.get(d.id,'') %}{% set suggested=suggestions.get(d.id,'') %}{% set conflict=old and old!=uid %}
+    <tr data-open="{{'1' if not uid or not a or conflict else '0'}}"><td><strong>{{d.name}}</strong></td>
+    <td>{% if directory %}<select name="sb_{{d.id}}" aria-label="Shiftbase für {{d.name}}" data-original="{{uid if uid in directory and not conflict else ''}}">
+    <option value="" {% if conflict or (not suggested and uid not in directory) %}selected{% endif %}>{{'Unverändert: '+(directory.get(uid,uid) if uid else 'nicht zugeordnet') if uid else '— Nicht zugeordnet —'}}</option>
+    {% for id,name in directory|dictsort(by='value') %}<option value="{{id}}" {% if not conflict and id==(uid or suggested) %}selected{% endif %}>{{name}} ({{id}})</option>{% endfor %}</select>
+    {% else %}{{uid or '— Nicht zugeordnet —'}}{% endif %}
+    {% if conflict %}<small class="neg">Krank/Urlaub bisher: {{directory.get(old,old)}} ({{old}})</small>{% elif suggested %}<small class="muted">Vorschlag</small>{% endif %}</td>
+    <td>{% if a %}<strong>{{a.pdf_name}}</strong> <small>Pers.-Nr. {{a.personal_no}}</small>
+    {% elif options.get(d.id) %}<select name="pdf_{{d.id}}" aria-label="DATEV für {{d.name}}" data-original=""><option value="">— Nicht zugeordnet —</option>{% for r in options[d.id] %}<option value="{{r.page_no}}" {% if r.page_no==pdf_suggestions.get(d.id) %}selected{% endif %}>{{r.employee_name}} ({{r.personal_no}})</option>{% endfor %}</select>
+    {% else %}<span class="muted">Keine passende PDF im Import</span>{% endif %}</td></tr>
+    {% endfor %}</tbody></table></div>
+    <div class="central-save"><span id="central-map-count" role="status">Alle ausgewählten Zuordnungen werden gemeinsam gespeichert.</span><button class="primary" type="submit" id="central-map-submit">Alle Zuordnungen speichern</button></div>
+    </form></div>
+    <script>(()=>{const form=document.getElementById('central-map-form'),s=document.getElementById('central-map-search'),open=document.getElementById('central-map-open'),count=document.getElementById('central-map-count'),button=document.getElementById('central-map-submit'),rows=Array.from(document.querySelectorAll('#central-map-table tbody tr'));
+    function refresh(){const q=s.value.toLocaleLowerCase('de');let n=0;rows.forEach(r=>{const selected=Array.from(r.querySelectorAll('select')).map(x=>x.selectedOptions[0]?.textContent||'').join(' ');r.hidden=(open.checked&&r.dataset.open!=='1')||!(r.cells[0].textContent+' '+selected+' '+r.cells[2].querySelector('strong')?.textContent+' '+(r.cells[2].querySelector('small')?.textContent||'')).toLocaleLowerCase('de').includes(q);r.querySelectorAll('select').forEach(x=>{if(x.value&&x.value!==x.dataset.original)n++})});count.textContent=n?n+' neue oder geänderte Zuordnungen (auch ausgeblendete Zeilen)':'Keine neuen Zuordnungen ausgewählt';button.disabled=!n;}
+    s.addEventListener('input',refresh);open.addEventListener('change',refresh);form.addEventListener('change',refresh);refresh();})();</script>
+    """,drivers=drivers,mapped=mapped,legacy=legacy,directory=directory,identities=identities,options=options,batches=batches,batch_id=batch_id,token=_sb_csrf_token(),suggestions=suggestions,pdf_suggestions=pdf_suggestions)
     return _sbpay_no_cache(make_response(base_page('Mitarbeiterzuordnung',body,'employee_mapping')))
 
 
