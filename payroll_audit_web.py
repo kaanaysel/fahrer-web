@@ -365,36 +365,48 @@ HOME="""<div class="card"><h2>Neue Lohnabrechnungsprüfung</h2>
 {% for r in runs %}<tr><td>{{"%02d"|format(r.month)}}/{{r.year}}</td><td>{{r.mode}}</td><td>{{r.created_at}}</td><td>{{r.revision}}</td><td><a class="btn" href="{{url_for('admin_payroll_audit_result',run_id=r.id)}}">Öffnen</a></td></tr>{% else %}<tr><td colspan="5">Noch keine Prüfungen.</td></tr>{% endfor %}</tbody></table></div></div>"""
 
 
-RESULTS="""<div class="card"><h2>Prüfung {{ "%02d"|format(run.month) }}/{{run.year}}</h2>
-<p class="muted">Parser {{run.parser_version}} · Revision {{run.revision}} · {{run.created_at}}. Keine Lohnfreigabe. Unbekannte Werte werden als — angezeigt.</p>
+RESULTS="""<style>
+.audit-actions{display:flex;flex-wrap:wrap;gap:8px}.audit-actions .btn{width:auto;flex:0 1 auto}
+.audit-controls{display:flex;gap:16px;align-items:end;flex-wrap:wrap;margin:16px 0}
+.audit-controls input[type=checkbox]{width:auto;margin:0}.audit-controls label:last-child{display:flex;align-items:center;gap:8px;padding:10px 0}
+#audit-table{min-width:880px}#audit-table th,#audit-table td{vertical-align:top}
+#audit-table tbody+tbody tr:first-child td{border-top:2px solid #cbd5e1}
+#audit-table tbody[hidden]{display:none}#audit-table .audit-shift{background:#eef6ff}#audit-table .audit-cloud{background:#f1f5f9}#audit-table .audit-datev{background:#f0fdf4}
+#audit-table .audit-notes{font-size:.85em;line-height:1.4;max-width:290px}#audit-table .audit-notes p{margin:0 0 6px}
+#audit-table .audit-action{padding:10px 12px}#audit-table .audit-action form{display:inline-block;vertical-align:top;margin:4px 16px 8px 0;max-width:420px}
+#audit-table .audit-action input[type=checkbox]{width:auto}#audit-table .audit-action textarea{min-height:44px}
+</style><div class="card"><h2>Lohnabrechnungsprüfung {{ "%02d"|format(run.month) }}/{{run.year}}</h2>
+<p><strong>Vergleich: {{'Shiftbase-PDF mit DATEV-Lohnabrechnung' if run.mode=='pdf' else 'Plus/Minus Cloud mit DATEV-Lohnabrechnung'}}</strong></p>
+<p class="muted">Parser {{run.parser_version}} · Revision {{run.revision}} · {{run.created_at}}. Keine Lohnfreigabe. — bedeutet nicht verfügbar / nicht sicher prüfbar, nicht 0.</p>
 {% if error %}<p class="neg">{{error}}</p>{% endif %}
-<div class="grid grid-4"><div class="kpi">Soll-Datensätze<b>{{timesheets.people|length}}</b></div><div class="kpi">DATEV-Abrechnungen<b>{{payroll.people|length}}</b></div><div class="kpi">Übereinstimmungen<b>{{counts.MATCH+counts.EXPLAINED_DIFFERENCE}}</b></div><div class="kpi">Abweichungen / fehlende Abrechnung<b>{{counts.DIFFERENCE+counts.MISSING_PAYROLL}}</b></div></div>
-<p>Rechnerische Mehrvergütung: <strong>{{m(plus)}}</strong> · Mindervergütung: <strong>{{m(minus)}}</strong>. Nur eindeutig bezifferbare Abweichungen sind enthalten.</p>
-<p><a class="btn" href="{{url_for('admin_payroll_audit')}}">Neue Prüfung / Historie</a> <a class="btn" href="{{url_for('admin_payroll_audit_export',run_id=run.id)}}">Excel vollständig</a> <a class="btn" href="{{url_for('admin_payroll_audit_export',run_id=run.id,only='differences')}}">Excel für Lohnbüro</a></p>
+<div class="grid grid-4"><div class="kpi">{{'Shiftbase-Mitarbeiter' if run.mode=='pdf' else 'Cloud-Mitarbeiter'}}<b>{{timesheets.people|length}}</b></div><div class="kpi">DATEV-Abrechnungen<b>{{payroll.people|length}}</b></div><div class="kpi">Übereinstimmungen<b>{{counts.MATCH+counts.EXPLAINED_DIFFERENCE}}</b></div><div class="kpi">Abweichungen / fehlende Abrechnung<b>{{counts.DIFFERENCE+counts.MISSING_PAYROLL}}</b></div></div>
+<p>Weitere Ergebnisse: Manuell prüfen <strong>{{counts.REVIEW_REQUIRED}}</strong> · Festgehalt <strong>{{counts.FIXED_SALARY}}</strong> · Arbeitszeitnachweis fehlt <strong>{{counts.MISSING_TIMESHEET}}</strong> · Keine Aktivität <strong>{{counts.NO_ACTIVITY}}</strong></p>
+<p>Rechnerisch zu viel abgerechnet: <strong>{{m(plus)}}</strong> · zu wenig abgerechnet: <strong>{{m(minus)}}</strong>. Nur eindeutig bezifferbare Abweichungen sind enthalten.</p>
+<div class="audit-actions"><a class="btn" href="{{url_for('admin_payroll_audit')}}">Neue Prüfung / Historie</a> <a class="btn" href="{{url_for('admin_payroll_audit_export',run_id=run.id)}}">Excel vollständig</a> <a class="btn" href="{{url_for('admin_payroll_audit_export',run_id=run.id,only='differences')}}">Excel für Lohnbüro</a></div>
 {% for issue in timesheets.issues+payroll.issues %}<p class="neg">{{issue}}</p>{% endfor %}
-<details><summary>Verarbeitete PDF-Seiten</summary><p>Arbeitszeitquelle: {{timesheets.manifest|length}} PDF-Seiten; DATEV: {{payroll.manifest|length}} PDF-Seiten.</p>
+<details><summary>Verarbeitete PDF-Seiten</summary><p>Shiftbase: {{timesheets.manifest|length}} PDF-Seiten; DATEV: {{payroll.manifest|length}} PDF-Seiten.</p>
 {% for doc in [timesheets,payroll] %}<p>{% for group in doc.manifest|groupby('type') %}{{group.grouper}}: {{group.list|length}} &nbsp; {% endfor %}</p>{% endfor %}</details></div>
-<div class="card"><h2>Mitarbeiterübersicht</h2><p class="muted">Soll = Arbeitszeitquelle bzw. Cloud-Abrechnungsstunden; Ist = DATEV. Differenz = Ist minus Soll. Krankheit und Urlaub werden separat verglichen. DATEV-Tage sind nicht unabhängig bestätigt, soweit nicht ausdrücklich ausgewiesen.</p>
-<label>Suche <input id="audit-search" placeholder="Mitarbeiter / Personalnummer"></label>
-<label><input type="checkbox" id="audit-only"> Nur Auffälligkeiten</label>
-<div class="table-wrap"><table id="audit-table"><thead><tr><th>Mitarbeiter / Status</th><th>Arbeit Soll / Ist / Δ</th><th>Krank Soll / Ist / Δ</th><th>Urlaub Soll / Ist / Δ</th><th>Details</th></tr></thead><tbody>
-{% for r in results %}{% set sk=str(r.shift_page) %}{% set pk=str(r.pay_page) %}{% set s=sources.get(sk) %}{% set p=pays.get(pk) %}{% set review=reviews.get(str(r.shift_page or 0)+':'+str(r.pay_page or 0),{}) %}
-<tr data-good="{{'yes' if r.status in green or r.status=='NO_ACTIVITY' else 'no'}}">
-<td><strong>{{r.name or 'Unbekannter Empfänger'}}</strong><br><span class="{{'neg' if r.status in red else 'pos' if r.status in green else 'muted'}}">{{status[r.status]}}</span><br>{{r.number}}{% if review.checked %}<br>Manuell geprüft{% endif %}</td>
+<div class="card"><h2>Mitarbeiterübersicht</h2>
+<p class="muted">Jede Datenquelle hat eine eigene Spalte. Im PDF-Modus wird Shiftbase mit DATEV verglichen. Im Cloud-Modus werden die Cloud-Abrechnungsstunden und, falls vorhanden, die verifizierten Shiftbase-Abwesenheitsstunden mit DATEV verglichen. Differenz = DATEV minus Vergleichswert; dokumentierte Ausnahmen werden berücksichtigt. Abwesenheitstage stammen aus der Arbeitszeitquelle, nicht aus DATEV.</p>
+<div class="audit-controls"><label>Suche <input id="audit-search" placeholder="Mitarbeiter / Personalnummer"></label>
+<label><input type="checkbox" id="audit-only"> Nur Auffälligkeiten</label></div>
+<div class="table-wrap"><table id="audit-table"><thead><tr><th>Mitarbeiter / Status</th><th>Kategorie</th><th class="audit-shift">Shiftbase<br><small>PDF-Nachweis</small></th><th class="audit-cloud">Plus/Minus Cloud<br><small>Unsere Software</small></th><th class="audit-datev">DATEV<br><small>Lohnabrechnung</small></th><th>Vergleichswert<br><small>nach Ausnahmen</small></th><th>Differenz<br><small>DATEV − Vergleich</small></th><th>Hinweise</th></tr></thead>
+{% for r in results %}{% set s=sources.get(str(r.shift_page)) %}{% set p=pays.get(str(r.pay_page)) %}{% set review=reviews.get(str(r.shift_page or 0)+':'+str(r.pay_page or 0),{}) %}
+<tbody data-good="{{'yes' if r.status in green or r.status=='NO_ACTIVITY' else 'no'}}" data-person="{{r.name}} {{r.pay_name or ''}} {{r.number}}">
 {% for c in ['work','sick','vacation'] %}{% set v=(r['values']|selectattr('category','equalto',c)|list|first) %}
-<td>{% if v %}{{h(v.expected)}} / {{h(v.actual)}}<br><strong class="{{'neg' if v.difference else ''}}">{{h(v.difference)}} h</strong>{% if v.days is defined and v.days is not none %}<br>{{v.days}} erfasste Tage{% endif %}{% else %}—{% endif %}</td>{% endfor %}
-<td><details><summary>Prüfdetails</summary>
-{% if r.pay_name and r.pay_name!=r.name %}<p>DATEV-Name: {{r.pay_name}}</p>{% endif %}
-{% if s %}<p>{% if s.cloud %}Cloud-Fahrer-ID {{s.driver_id}} · tatsächlich gearbeitet: {{h(s.worked)}} h{% if s.absence_pdf_page %} · Abwesenheiten PDF-Seite {{s.absence_pdf_page}}{% endif %}{% else %}Shiftbase-Seite {{s.page}} / Zusammenfassung {{s.summary_page}}{% endif %}</p>
-{% if s.absences %}<ul>{% for a in s.absences %}<li>{{a.day}}. · {{a.label}} · {{h(a.seconds)}} h · Seite {{a.page}}</li>{% endfor %}</ul>{% endif %}{% endif %}
-{% if p %}<p>DATEV PDF-Seite {{p.page}}</p><ul>{% for item in p['items'] %}<li>{{item.code}} {{item.description}}: {{h(item.seconds)}} h × {{m(item.rate_cents)}} = {{m(item.amount_cents)}}</li>{% endfor %}</ul>{% endif %}
-{% for v in r['values'] %}<p>{{labels[v.category]}}: erfasst {{h(v.recorded)}} h; Soll {{h(v.expected)}} h; Ist {{h(v.actual)}} h; Differenz {{h(v.difference)}} h; rechnerisch {{m(v.cents)}}</p>{% endfor %}
-{% for n in r.notes %}<p class="muted">{{n}}</p>{% endfor %}
-{% if s and (not p or r.status=='REVIEW_REQUIRED') %}<form method="post" action="{{url_for('admin_payroll_audit_review',run_id=run.id)}}"><input type="hidden" name="csrf_token" value="{{token}}"><input type="hidden" name="revision" value="{{run.revision}}"><input type="hidden" name="action" value="map"><input type="hidden" name="source" value="{{s.page}}">
-<p>Zuordnungsvorschläge sind keine Identitätsbestätigung.</p><select name="target" required><option value="">DATEV-Empfänger wählen</option>{% for c in r.candidates %}<option value="{{c.page}}">{{c.name}} · {{c.number}} (Vorschlag {{c.score}}%)</option>{% endfor %}<optgroup label="Alle DATEV-Abrechnungen">{% for x in payroll.people %}<option value="{{x.page}}">{{x.name}} · {{x.number}}</option>{% endfor %}</optgroup></select>
+<tr>{% if loop.first %}<td rowspan="3"><strong>{{r.name or 'Unbekannter Empfänger'}}</strong><br><span class="{{'neg' if r.status in red else 'pos' if r.status in green else 'muted'}}">{{status[r.status]}}</span><br>{% if r.number %}Pers.-Nr. {{r.number}}{% endif %}{% if r.pay_name and r.pay_name!=r.name %}<br>DATEV: {{r.pay_name}}{% endif %}{% if review.checked %}<br>Manuell geprüft{% endif %}</td>{% endif %}
+<td><strong>{{labels[c]}}</strong></td>
+<td class="audit-shift">{% if v and s and (not s.cloud or (c!='work' and s.absence_pdf_page)) %}{{h(v.recorded)}} h{% if c!='work' %}<br><small>{{s.absences|selectattr('category','equalto',c)|map(attribute='day')|unique|list|length}} Tage</small>{% endif %}{% else %}—{% endif %}</td>
+<td class="audit-cloud">{% if s and s.cloud %}{% if c=='work' %}{{h(s['values']['work'])}} h Abrechnung<br><small>{{h(s.worked)}} h gearbeitet</small>{% elif c=='sick' %}{{s.cloud_sick_days or '—'}}{% else %}{{s.cloud_vacation_days or '—'}}{% endif %}{% else %}—{% endif %}</td>
+<td class="audit-datev">{% if v and v.actual is not none %}{{h(v.actual)}} h{% else %}—{% endif %}</td>
+<td>{% if v and v.expected is not none %}{{h(v.expected)}} h{% else %}—{% endif %}</td>
+<td>{% if v and v.difference is not none %}<strong class="{{'neg' if v.difference else 'pos'}}">{{'+' if v.difference>0 else ''}}{{h(v.difference)}} h</strong>{% if v.cents is not none and v.cents!=0 %}<br>{{m(v.cents)}}{% endif %}{% else %}—{% endif %}</td>
+{% if loop.first %}<td rowspan="3" class="audit-notes">{% for n in r.notes %}<p>{{n}}</p>{% endfor %}{% if review.comment %}<p><b>Kommentar:</b> {{review.comment}}</p>{% endif %}{% if not r.notes and not review.comment %}—{% endif %}</td>{% endif %}</tr>{% endfor %}
+{% if r.status not in green or review.comment or review.checked %}<tr><td colspan="8" class="audit-action">{% if s and (not p or r.status=='REVIEW_REQUIRED') %}<form method="post" action="{{url_for('admin_payroll_audit_review',run_id=run.id)}}"><input type="hidden" name="csrf_token" value="{{token}}"><input type="hidden" name="revision" value="{{run.revision}}"><input type="hidden" name="action" value="map"><input type="hidden" name="source" value="{{s.page}}">
+<p>Identität vor der Zuordnung prüfen.</p><select name="target" required><option value="">DATEV-Empfänger wählen</option>{% for c in r.candidates %}<option value="{{c.page}}">{{c.name}} · {{c.number}} (Vorschlag {{c.score}}%)</option>{% endfor %}<optgroup label="Alle DATEV-Abrechnungen">{% for x in payroll.people %}<option value="{{x.page}}">{{x.name}} · {{x.number}}</option>{% endfor %}</optgroup></select>
 <p><label><input type="checkbox" name="confirm" value="yes" required> Identität anhand der Originalunterlagen bestätigt</label></p>
 <p><label><input type="checkbox" name="remember" value="yes"> Zuordnung für künftige Prüfungen merken</label></p><button class="btn" type="submit">Zuordnen und neu berechnen</button></form>{% endif %}
 <form method="post" action="{{url_for('admin_payroll_audit_review',run_id=run.id)}}"><input type="hidden" name="csrf_token" value="{{token}}"><input type="hidden" name="revision" value="{{run.revision}}"><input type="hidden" name="action" value="comment"><input type="hidden" name="source" value="{{r.shift_page or 0}}"><input type="hidden" name="pay_page" value="{{r.pay_page or 0}}">
 <p><label>Kommentar <textarea name="comment" maxlength="1000">{{review.comment or ''}}</textarea></label></p><p><label><input type="checkbox" name="checked" value="yes" {% if review.checked %}checked{% endif %}> Manuell geprüft (ändert keine Abweichung)</label></p><button class="btn" type="submit">Speichern</button></form>
-</details></td></tr>{% endfor %}</tbody></table></div></div>
-<script>(function(){const search=document.getElementById('audit-search'),only=document.getElementById('audit-only');function filter(){const q=search.value.toLocaleLowerCase('de');document.querySelectorAll('#audit-table tbody tr').forEach(r=>{r.hidden=(only.checked&&r.dataset.good==='yes')||!r.cells[0].textContent.toLocaleLowerCase('de').includes(q);});}search.addEventListener('input',filter);only.addEventListener('change',filter);})();</script>"""
+</td></tr>{% endif %}</tbody>{% endfor %}</table></div></div>
+<script>(function(){const search=document.getElementById('audit-search'),only=document.getElementById('audit-only');function filter(){const q=search.value.toLocaleLowerCase('de');document.querySelectorAll('#audit-table tbody').forEach(r=>{r.hidden=(only.checked&&r.dataset.good==='yes')||!r.dataset.person.toLocaleLowerCase('de').includes(q);});}search.addEventListener('input',filter);only.addEventListener('change',filter);})();</script>"""
