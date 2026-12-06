@@ -236,6 +236,25 @@ class ExistingAppTests(unittest.TestCase):
                     self.assertEqual(mapping.status_code,200)
                     self.assertIn("Test Person",mapping.get_data(as_text=True))
                     self.assertIn("DATEV",mapping.get_data(as_text=True))
+                    self.assertIn("Alle Zuordnungen speichern",mapping.get_data(as_text=True))
+                    self.assertNotIn("Identität bestätigt",mapping.get_data(as_text=True))
+                mapping_url="/admin/mitarbeiterzuordnung"
+                users=[{"id":"123456789","name":"Test Person"}]
+                with patch.object(module, "_shiftbase_config", return_value={"mock_dir":False}), \
+                     patch.object(module, "_shiftbase_get_all", return_value=users):
+                    mapping=client.get(mapping_url)
+                    self.assertEqual(mapping.status_code,200)
+                    self.assertIn('value="123456789" selected',mapping.get_data(as_text=True))
+                    # An invalid PDF in the same submission must not save Shiftbase either.
+                    failed=client.post(mapping_url,data={"csrf_token":"synthetic-csrf",
+                        f"sb_{did}":"123456789",f"pdf_{did}":"1"})
+                    self.assertEqual(failed.status_code,302)
+                    with module.db_conn() as conn:
+                        self.assertNotIn(did,module._sb_mapping(conn))
+                    saved=client.post(mapping_url,data={"csrf_token":"synthetic-csrf",f"sb_{did}":"123456789"})
+                    self.assertEqual(saved.status_code,302)
+                    with module.db_conn() as conn:
+                        self.assertEqual(module._sb_mapping(conn).get(did),"123456789")
                 for mode in ("pdf","cloud"):
                     result=client.post(home,data={"csrf_token":"synthetic-csrf","year":"2026","month":"2","mode":mode,
                         "shiftbase_pdf":(BytesIO(sample_shift()),"shift.pdf"),
