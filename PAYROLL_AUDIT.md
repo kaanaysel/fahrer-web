@@ -14,8 +14,8 @@ Administratoren finden das Modul in der bestehenden Navigation unter **Lohnabrec
 
 - payroll_audit.py: lokale Textauswertung mit der bestehenden Bibliothek pypdf 5.9.0, exakte Zeit-/Centberechnung und getrennte Kategorien. Keine OCR, KI oder API.
 - payroll_audit_web.py: bestehende Flask-Adminrechte, CSRF, No-Cache-Header, eigene Prüfgeschichte und Excel-Export (openpyxl).
-- Bestehende bestätigte Portalzuordnungen werden nur lesend verwendet. Zusätzliche Audit-Zuordnungen sind getrennt gespeichert.
-- Die drei neuen Datenbanktabellen werden mit der vorhandenen SQLite/PostgreSQL-Verbindung angelegt; Originalstunden, Lohnabrechnungsempfänger und Veröffentlichungen werden nicht verändert.
+- Unter **Mitarbeiterzuordnung** werden Cloud-Fahrer, Shiftbase-ID und anhand der importierten Original-PDF bestätigte DATEV-Namen samt Personalnummer zentral verwaltet. Dauerhafte DATEV-Zuordnungen werden für Portal und neue Prüfungen verwendet. Historische Audit-Zuordnungen bleiben als Fallback erhalten; neue manuelle Prüfkorrekturen gelten nur für den jeweiligen Prüflauf. Alte Krank-/Urlaub-Zuordnungen werden erst bei einer neuen live geprüften zentralen Bestätigung ersetzt. Widersprüche werden nicht automatisch überschrieben.
+- Die Prüftabellen und die zentrale DATEV-Identitätstabelle werden mit der vorhandenen SQLite/PostgreSQL-Verbindung angelegt. Bestehende Originalstunden, historische Prüfergebnisse und veröffentlichte PDF-Dateien werden nicht verändert.
 - Original-PDFs, Adressen, Bank- und Steuerdaten werden nicht als Prüfdateien gespeichert. Identitätsinformationen, benötigte Stunden-/Abwesenheitsdaten, Hashes und Prüfergebnisse sind vertrauliche Daten in der bestehenden Datenbank. Die Datenbank-Backups müssen entsprechend geschützt sein.
 - Niemals echte Mitarbeiter-PDFs oder personenbezogene Regressionstestwerte in dieses öffentliche Repository oder GitHub-Actions-Artefakte hochladen.
 
