@@ -169,6 +169,9 @@ class WebTests(unittest.TestCase):
         self.assertEqual(result.status_code,200)
         self.assertIn("Test Person",result.get_data(as_text=True))
         self.assertIn("Abweichung",result.get_data(as_text=True))
+        self.assertIn("Plus/Minus Cloud",result.get_data(as_text=True))
+        self.assertIn("DATEV",result.get_data(as_text=True))
+        self.assertNotIn("Prüfdetails",result.get_data(as_text=True))
         self.assertEqual(self.client.get(r.location).status_code,403)
         exported=self.client.get(r.location+"/export.xlsx",headers=self.header)
         self.assertEqual(exported.status_code,200)
@@ -176,7 +179,7 @@ class WebTests(unittest.TestCase):
 
 
 
-    def test_manual_mapping_is_explicit_and_remembered(self):
+    def test_manual_mapping_is_explicit_and_run_specific(self):
         home="/admin/lohnabrechnungspruefung"
         def start():
             return self.client.post(home,headers=self.header,data={"csrf_token":"test","year":"2026","month":"2",
@@ -190,11 +193,14 @@ class WebTests(unittest.TestCase):
         assigned=self.client.post(r.location+"/review",headers=self.header,data={"csrf_token":"test","revision":"0",
             "action":"map","source":"1","target":"1","confirm":"yes","remember":"yes"})
         self.assertEqual(assigned.status_code,302)
+        assigned_html=self.client.get(assigned.location,headers=self.header).get_data(as_text=True)
+        self.assertIn("DATEV: Test Person",assigned_html)
         repeated=start()
         self.assertEqual(repeated.status_code,302)
         html=self.client.get(repeated.location,headers=self.header).get_data(as_text=True)
         self.assertIn("Test Other Person",html)
-        self.assertIn("DATEV-Name: Test Person",html)
+        self.assertNotIn("DATEV: Test Person",html)
+        self.assertIn("Mitarbeiterzuordnung",html)
 
 
 class ExistingAppTests(unittest.TestCase):
@@ -225,6 +231,11 @@ class ExistingAppTests(unittest.TestCase):
                     conn.execute("""INSERT INTO monthly_data(driver_id,year,month,worked_hours,payroll_hours,updated_at)
                         VALUES (?,?,?,?,?,?)""",(did,2026,2,8,7.5,now))
                     conn.commit()
+                with patch.object(module, "_shiftbase_config", return_value={"mock_dir":True}):
+                    mapping=client.get("/admin/mitarbeiterzuordnung")
+                    self.assertEqual(mapping.status_code,200)
+                    self.assertIn("Test Person",mapping.get_data(as_text=True))
+                    self.assertIn("DATEV",mapping.get_data(as_text=True))
                 for mode in ("pdf","cloud"):
                     result=client.post(home,data={"csrf_token":"synthetic-csrf","year":"2026","month":"2","mode":mode,
                         "shiftbase_pdf":(BytesIO(sample_shift()),"shift.pdf"),
