@@ -195,12 +195,12 @@ def register(app, admin_required, base_page, db_conn, csrf_token, csrf_check, no
                 with db_conn() as conn:
                     schema(conn)
                     source=parsed if mode=="pdf" else cloud_source(conn,year,month,parsed)
-                    mappings=remembered_mappings(conn,source,payroll)
-                    if known_mappings:
-                        existing=known_mappings(conn,source,payroll,year,month)
-                        for k,v in existing.items():
-                            if k not in mappings and v not in mappings.values():
-                                mappings[k]=v
+                    # Central/portal identities take precedence. Historical audit-only
+                    # mappings remain a fallback for previously confirmed identities.
+                    mappings=known_mappings(conn,source,payroll,year,month) if known_mappings else {}
+                    for k,v in remembered_mappings(conn,source,payroll).items():
+                        if k not in mappings and v not in mappings.values():
+                            mappings[k]=v
                     results=compare(source,payroll,mappings)
                     run_id=secrets.token_hex(16)
                     conn.execute("""INSERT INTO payroll_audit_runs
@@ -255,9 +255,9 @@ def register(app, admin_required, base_page, db_conn, csrf_token, csrf_check, no
                     raise AuditError("DATEV-Abrechnung ist bereits einem anderen Mitarbeiter zugeordnet.")
                 mappings[str(source_id)]=target
                 new_results=compare(source,payroll,mappings)
-                remember=request.form.get("remember")=="yes"
-                if remember and not source_key(person):
-                    raise AuditError("Dauerhafte Zuordnung benötigt eine eindeutige Cloud-ID oder eine Kennung im Arbeitszeitnachweis.")
+                # A manual correction belongs to this run only. Permanent identities
+                # are managed centrally, not in the audit history.
+                remember=False
             elif action=="unmap":
                 mappings.pop(str(source_id),None)
                 new_results=compare(source,payroll,mappings)
@@ -349,7 +349,7 @@ def register(app, admin_required, base_page, db_conn, csrf_token, csrf_check, no
 
 
 HOME="""<div class="card"><h2>Neue Lohnabrechnungsprüfung</h2>
-<p>Lokale Prüfung ohne KI, OCR oder externe API. Es werden ausschließlich die angegebenen Daten verglichen. Lohnabrechnungsversand und Arbeitszeiten bleiben unverändert.</p>
+<p>Lokale Prüfung ohne KI, OCR oder externe API. Es werden ausschließlich die angegebenen Daten verglichen. Lohnabrechnungsversand und Arbeitszeiten bleiben unverändert.</p><p><a class="btn" href="/admin/mitarbeiterzuordnung">Zentrale Mitarbeiterzuordnung</a></p>
 <form method="post" enctype="multipart/form-data">
 <input type="hidden" name="csrf_token" value="{{token}}">
 <div class="grid grid-2"><label>Jahr <input name="year" type="number" min="2000" max="2100" value="{{year}}" required></label>
@@ -382,7 +382,7 @@ RESULTS="""<style>
 <div class="grid grid-4"><div class="kpi">{{'Shiftbase-Mitarbeiter' if run.mode=='pdf' else 'Cloud-Mitarbeiter'}}<b>{{timesheets.people|length}}</b></div><div class="kpi">DATEV-Abrechnungen<b>{{payroll.people|length}}</b></div><div class="kpi">Übereinstimmungen<b>{{counts.MATCH+counts.EXPLAINED_DIFFERENCE}}</b></div><div class="kpi">Abweichungen / fehlende Abrechnung<b>{{counts.DIFFERENCE+counts.MISSING_PAYROLL}}</b></div></div>
 <p>Weitere Ergebnisse: Manuell prüfen <strong>{{counts.REVIEW_REQUIRED}}</strong> · Festgehalt <strong>{{counts.FIXED_SALARY}}</strong> · Arbeitszeitnachweis fehlt <strong>{{counts.MISSING_TIMESHEET}}</strong> · Keine Aktivität <strong>{{counts.NO_ACTIVITY}}</strong></p>
 <p>Rechnerisch zu viel abgerechnet: <strong>{{m(plus)}}</strong> · zu wenig abgerechnet: <strong>{{m(minus)}}</strong>. Nur eindeutig bezifferbare Abweichungen sind enthalten.</p>
-<div class="audit-actions"><a class="btn" href="{{url_for('admin_payroll_audit')}}">Neue Prüfung / Historie</a> <a class="btn" href="{{url_for('admin_payroll_audit_export',run_id=run.id)}}">Excel vollständig</a> <a class="btn" href="{{url_for('admin_payroll_audit_export',run_id=run.id,only='differences')}}">Excel für Lohnbüro</a></div>
+<div class="audit-actions"><a class="btn" href="/admin/mitarbeiterzuordnung">Mitarbeiterzuordnung</a> <a class="btn" href="{{url_for('admin_payroll_audit')}}">Neue Prüfung / Historie</a> <a class="btn" href="{{url_for('admin_payroll_audit_export',run_id=run.id)}}">Excel vollständig</a> <a class="btn" href="{{url_for('admin_payroll_audit_export',run_id=run.id,only='differences')}}">Excel für Lohnbüro</a></div>
 {% for issue in timesheets.issues+payroll.issues %}<p class="neg">{{issue}}</p>{% endfor %}
 <details><summary>Verarbeitete PDF-Seiten</summary><p>Shiftbase: {{timesheets.manifest|length}} PDF-Seiten; DATEV: {{payroll.manifest|length}} PDF-Seiten.</p>
 {% for doc in [timesheets,payroll] %}<p>{% for group in doc.manifest|groupby('type') %}{{group.grouper}}: {{group.list|length}} &nbsp; {% endfor %}</p>{% endfor %}</details></div>
@@ -405,8 +405,8 @@ RESULTS="""<style>
 {% if r.status not in green or review.comment or review.checked %}<tr><td colspan="8" class="audit-action">{% if s and (not p or r.status=='REVIEW_REQUIRED') %}<form method="post" action="{{url_for('admin_payroll_audit_review',run_id=run.id)}}"><input type="hidden" name="csrf_token" value="{{token}}"><input type="hidden" name="revision" value="{{run.revision}}"><input type="hidden" name="action" value="map"><input type="hidden" name="source" value="{{s.page}}">
 <p>Identität vor der Zuordnung prüfen.</p><select name="target" required><option value="">DATEV-Empfänger wählen</option>{% for c in r.candidates %}<option value="{{c.page}}">{{c.name}} · {{c.number}} (Vorschlag {{c.score}}%)</option>{% endfor %}<optgroup label="Alle DATEV-Abrechnungen">{% for x in payroll.people %}<option value="{{x.page}}">{{x.name}} · {{x.number}}</option>{% endfor %}</optgroup></select>
 <p><label><input type="checkbox" name="confirm" value="yes" required> Identität anhand der Originalunterlagen bestätigt</label></p>
-<p><label><input type="checkbox" name="remember" value="yes"> Zuordnung für künftige Prüfungen merken</label></p><button class="btn" type="submit">Zuordnen und neu berechnen</button></form>{% endif %}
-<form method="post" action="{{url_for('admin_payroll_audit_review',run_id=run.id)}}"><input type="hidden" name="csrf_token" value="{{token}}"><input type="hidden" name="revision" value="{{run.revision}}"><input type="hidden" name="action" value="comment"><input type="hidden" name="source" value="{{r.shift_page or 0}}"><input type="hidden" name="pay_page" value="{{r.pay_page or 0}}">
-<p><label>Kommentar <textarea name="comment" maxlength="1000">{{review.comment or ''}}</textarea></label></p><p><label><input type="checkbox" name="checked" value="yes" {% if review.checked %}checked{% endif %}> Manuell geprüft (ändert keine Abweichung)</label></p><button class="btn" type="submit">Speichern</button></form>
+<p class="muted">Nur diese Prüfung korrigieren. Dauerhafte Zuordnungen unter <a href="/admin/mitarbeiterzuordnung">Mitarbeiterzuordnung</a> speichern.</p><button class="btn" type="submit">Für diese Prüfung zuordnen</button></form>{% endif %}
+<details><summary>Kommentar / manuell geprüft</summary><form method="post" action="{{url_for('admin_payroll_audit_review',run_id=run.id)}}"><input type="hidden" name="csrf_token" value="{{token}}"><input type="hidden" name="revision" value="{{run.revision}}"><input type="hidden" name="action" value="comment"><input type="hidden" name="source" value="{{r.shift_page or 0}}"><input type="hidden" name="pay_page" value="{{r.pay_page or 0}}">
+<p><label>Kommentar <textarea name="comment" maxlength="1000">{{review.comment or ''}}</textarea></label></p><p><label><input type="checkbox" name="checked" value="yes" {% if review.checked %}checked{% endif %}> Manuell geprüft (ändert keine Abweichung)</label></p><button class="btn" type="submit">Speichern</button></form></details>
 </td></tr>{% endif %}</tbody>{% endfor %}</table></div></div>
 <script>(function(){const search=document.getElementById('audit-search'),only=document.getElementById('audit-only');function filter(){const q=search.value.toLocaleLowerCase('de');document.querySelectorAll('#audit-table tbody').forEach(r=>{r.hidden=(only.checked&&r.dataset.good==='yes')||!r.dataset.person.toLocaleLowerCase('de').includes(q);});}search.addEventListener('input',filter);only.addEventListener('change',filter);})();</script>"""
