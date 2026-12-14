@@ -315,5 +315,40 @@ class ExistingAppTests(unittest.TestCase):
                     self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM portal_payroll_documents").fetchone()["n"],0)
 
 
+class ShiftbaseMappingDiagnosticsTests(unittest.TestCase):
+    def test_exact_identity_and_precise_failure_reasons(self):
+        import importlib
+        from unittest.mock import patch
+        module=importlib.import_module("cloud_plus_minus_webapp")
+        conn=sqlite3.connect(":memory:")
+        conn.row_factory=sqlite3.Row
+        try:
+            conn.execute("CREATE TABLE drivers(id INTEGER,name TEXT,is_active INTEGER,is_disposition INTEGER)")
+            conn.execute("INSERT INTO drivers VALUES(1,'Test Person',1,0)")
+            def user(uid,name):
+                return {"User":{"id":uid,"name":name}}
+            def verify(users):
+                module._sb_verify_mapping_updates(conn,{1:"101"},{1:"101"},live_users=users)
+            with patch.object(module,"_shiftbase_config",return_value={"mock_dir":""}):
+                verify([user(101,"09 Test Person")])
+                self.assertEqual(module._sb_user_display({"firstName":" Test ","lastName":"Person"}),"Test Person")
+                verify([{"User":{"id":101,"firstName":"Test","lastName":"Person"}}])
+                with self.assertRaisesRegex(ValueError,"Namen stimmen nicht überein"):
+                    verify([user(101,"Other Person")])
+                with self.assertRaisesRegex(ValueError,"Shiftbase-ID kommt.*mehrfach"):
+                    verify([user(101,"Test Person"),user(101,"Test Person")])
+                with self.assertRaisesRegex(ValueError,"Name kommt in Shiftbase mehrfach"):
+                    verify([user(101,"Test Person"),user(102,"Test Person")])
+                with self.assertRaisesRegex(ValueError,"aktuelle.*Benutzerliste"):
+                    verify([user(102,"Test Person")])
+                with self.assertRaisesRegex(ValueError,"&lt;"):
+                    verify([user(101,"<Other> Person")])
+                conn.execute("INSERT INTO drivers VALUES(2,'Test Person',1,0)")
+                with self.assertRaisesRegex(ValueError,"Cloud-Name kommt mehrfach"):
+                    verify([user(101,"Test Person")])
+        finally:
+            conn.close()
+
+
 if __name__=="__main__":
     unittest.main()

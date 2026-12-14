@@ -4092,8 +4092,10 @@ def _sb_absence_name(row):
 
 def _sb_user_display(row):
     name=_sb_value(row,'name','full_name','display_name')
-    if name: return str(name)
-    return ' '.join(filter(None,[str(row.get('first_name') or ''),str(row.get('last_name') or '')])).strip() or 'Ohne Name'
+    if isinstance(name,str) and name.strip():
+        return ' '.join(name.split())
+    parts = [_sb_value(row, 'first_name'), _sb_value(row, 'last_name')]
+    return ' '.join(' '.join(p.split()) for p in parts if isinstance(p,str) and p.strip()) or 'Ohne Name'
 
 
 def _sb_month_window(year, month):
@@ -4151,16 +4153,46 @@ def _sb_verify_mapping_updates(conn, updates, resulting_map, live_users=None):
         SELECT id,name FROM drivers
         WHERE is_active=1 AND COALESCE(is_disposition,0)=0""").fetchall()]
     local = {int(p['id']): _sbpay_norm(p['name']) for p in people}
+    local_display = {int(p['id']): str(p['name']) for p in people}
     local_name_counts = Counter(local.values())
-    pairs, uid_counts, name_counts = _sb_verified_directory(
-        live_users if live_users is not None else _shiftbase_get_all('users'))
+    users = live_users if live_users is not None else _shiftbase_get_all('users')
+    pairs, uid_counts, name_counts = _sb_verified_directory(users)
+    remote_display = {}
+    for item in users:
+        person = _sb_get(item, 'User')
+        if not isinstance(person, dict):
+            person = item
+        remote_id = _sb_id(person, 'id', 'user_id')
+        if remote_id:
+            remote_display.setdefault(str(remote_id), []).append(_sb_user_display(person))
     for did, uid in proposed.items():
-        if (not re.fullmatch(r'[0-9]{1,20}', uid) or did not in local or
-                not local[did] or local_name_counts[local[did]] != 1 or
-                uid_counts[uid] != 1 or name_counts[local[did]] != 1 or
-                (uid, local[did]) not in pairs):
-            raise ValueError('Shiftbase-ID/Name nicht eindeutig live bestätigt für Cloud-Fahrer-ID '
-                             +str(did)+'. Nichts gespeichert.')
+        reason = None
+        name = local.get(did, '')
+        if not re.fullmatch(r'[0-9]{1,20}', uid):
+            reason = 'Ungültiges Format der Shiftbase-ID.'
+        elif did not in local or not name:
+            reason = 'Cloud-Fahrer fehlt, ist inaktiv oder besitzt keinen gültigen Namen.'
+        elif local_name_counts[name] != 1:
+            reason = 'Der Cloud-Name kommt mehrfach vor.'
+        elif uid_counts[uid] == 0:
+            reason = 'Die ausgewählte Shiftbase-ID ist in der aktuellen Benutzerliste nicht eindeutig mit Namen vorhanden. Bitte die Seite neu laden.'
+        elif uid_counts[uid] != 1:
+            reason = 'Die ausgewählte Shiftbase-ID kommt in der aktuellen Benutzerliste mehrfach vor.'
+        elif (uid, name) not in pairs:
+            names = remote_display.get(uid, [])
+            shown = names[0] if len(names) == 1 else 'nicht eindeutig'
+            reason = ('Die Namen stimmen nicht überein: Cloud „' + local_display[did]
+                      + '“, Shiftbase „' + shown + '“. Bitte die Schreibweise und Identität im Originalsystem prüfen.')
+        elif name_counts[name] != 1:
+            reason = 'Der Name kommt in Shiftbase mehrfach vor. Bitte die doppelten Profile in Shiftbase prüfen.'
+        if reason:
+            # base_page currently renders flash messages as HTML, so escape
+            # any display names derived from the Cloud or remote API here.
+            label = str(shiftbase_escape(local_display.get(did, 'unbekannt')))
+            safe_reason = str(shiftbase_escape(reason))
+            safe_uid = str(shiftbase_escape(uid))
+            raise ValueError(label + ' (Cloud-Fahrer-ID ' + str(did) + ', Shiftbase-ID '
+                             + safe_uid + '): ' + safe_reason + ' Nichts gespeichert.')
 
 
 @app.get('/admin/shiftbase/mapping-audit')
