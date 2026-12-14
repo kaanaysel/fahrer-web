@@ -255,6 +255,30 @@ class ExistingAppTests(unittest.TestCase):
                     self.assertEqual(saved.status_code,302)
                     with module.db_conn() as conn:
                         self.assertEqual(module._sb_mapping(conn).get(did),"123456789")
+                # A manually selected short/long first name must also work
+                # through the real central mapping form and the monthly report.
+                with module.db_conn() as conn:
+                    now=module.now_iso()
+                    short_id=conn.execute("""INSERT INTO drivers(name,username,password_hash,created_at,updated_at)
+                        VALUES (?,?,?,?,?)""",("Alex Example","synthetic-short","unused",now,now)).lastrowid
+                    conn.commit()
+                variant_users=users+[{"id":"987654321","name":"Alexander Example"}]
+                with patch.object(module, "_shiftbase_config", return_value={"mock_dir":False}), \
+                     patch.object(module, "_shiftbase_get_all", return_value=variant_users):
+                    page=client.get(mapping_url)
+                    self.assertEqual(page.status_code,200)
+                    self.assertNotIn('value="987654321" selected',page.get_data(as_text=True))
+                    saved=client.post(mapping_url,data={"csrf_token":"synthetic-csrf",f"sb_{short_id}":"987654321"})
+                    self.assertEqual(saved.status_code,302)
+                    with module.db_conn() as conn:
+                        self.assertEqual(module._sb_mapping(conn).get(short_id),"987654321")
+                        report=module._sb_report(conn,2026,2,variant_users,[],[])
+                        result=next(row for row in report["results"] if row["driver_id"]==short_id)
+                        self.assertEqual(result["shiftbase_name"],"Alexander Example")
+                        self.assertFalse(any("Arbeitszeiten gesperrt" in note for note in result["notes"]))
+                        conn.execute("DELETE FROM shiftbase_driver_map WHERE driver_id=?",(short_id,))
+                        conn.execute("DELETE FROM drivers WHERE id=?",(short_id,))
+                        conn.commit()
                 # A historical spelling must never block a corrected current identity.
                 batch_id="a"*32
                 with module.db_conn() as conn:
@@ -346,6 +370,47 @@ class ShiftbaseMappingDiagnosticsTests(unittest.TestCase):
                 conn.execute("INSERT INTO drivers VALUES(2,'Test Person',1,0)")
                 with self.assertRaisesRegex(ValueError,"Cloud-Name kommt mehrfach"):
                     verify([user(101,"Test Person")])
+        finally:
+            conn.close()
+
+
+    def test_selected_alex_alexander_variant_and_duplicate_protection(self):
+        import importlib
+        from unittest.mock import patch
+        module=importlib.import_module("cloud_plus_minus_webapp")
+        conn=sqlite3.connect(":memory:")
+        conn.row_factory=sqlite3.Row
+        try:
+            conn.execute("CREATE TABLE drivers(id INTEGER,name TEXT,is_active INTEGER,is_disposition INTEGER)")
+            conn.execute("INSERT INTO drivers VALUES(1,'Alex Example',1,0)")
+            def user(uid,name):
+                return {"User":{"id":uid,"name":name}}
+            def verify(users, uid="101"):
+                module._sb_verify_mapping_updates(conn,{1:uid},{1:uid},live_users=users)
+            local=[{"id":1,"name":"Alex Example"}]
+            users=[user(101,"Alexander Example")]
+            with patch.object(module,"_shiftbase_config",return_value={"mock_dir":""}):
+                verify(users)
+                self.assertEqual(module._sb_payroll_verified_drivers(local,local,{1:"101"},users),{1:"101"})
+                self.assertEqual(module._sb_payroll_verified_drivers(local,local,{},users),{})
+                with self.assertRaisesRegex(ValueError,"Namen stimmen nicht überein"):
+                    verify([user(101,"Alexander Other")])
+                with self.assertRaisesRegex(ValueError,"Namen stimmen nicht überein"):
+                    verify([user(101,"Alexandra Example")])
+                with self.assertRaisesRegex(ValueError,"Namensvariante ist nicht eindeutig"):
+                    verify(users+[user(102,"Alex Example")])
+                with self.assertRaisesRegex(ValueError,"Shiftbase-ID kommt.*mehrfach"):
+                    verify(users+users)
+                self.assertEqual(module._sb_payroll_verified_drivers(local,local,{1:"101"},users+[user(102,"Alex Example")]),{})
+                with self.assertRaisesRegex(ValueError,"Shiftbase-ID mehrfach vergeben"):
+                    module._sb_verify_mapping_updates(conn,{1:"101"},{1:"101",2:"101"},live_users=users)
+                conn.execute("INSERT INTO drivers VALUES(2,'Alexander Example',1,0)")
+                with self.assertRaisesRegex(ValueError,"Namensvariante ist nicht eindeutig"):
+                    verify(users)
+                # The confidential PDF delivery still requires its separate exact live identity.
+                with patch.object(module,"_sbpay_cached_users",return_value=users):
+                    with self.assertRaises(module.ShiftbaseIntegrationError):
+                        module._sbpay_assert_shiftbase_recipient("101","Alex Example")
         finally:
             conn.close()
 
