@@ -350,5 +350,46 @@ class ShiftbaseMappingDiagnosticsTests(unittest.TestCase):
             conn.close()
 
 
+    def test_selected_alex_alexander_variant_and_duplicate_protection(self):
+        import importlib
+        from unittest.mock import patch
+        module=importlib.import_module("cloud_plus_minus_webapp")
+        conn=sqlite3.connect(":memory:")
+        conn.row_factory=sqlite3.Row
+        try:
+            conn.execute("CREATE TABLE drivers(id INTEGER,name TEXT,is_active INTEGER,is_disposition INTEGER)")
+            conn.execute("INSERT INTO drivers VALUES(1,'Alex Example',1,0)")
+            def user(uid,name):
+                return {"User":{"id":uid,"name":name}}
+            def verify(users, uid="101"):
+                module._sb_verify_mapping_updates(conn,{1:uid},{1:uid},live_users=users)
+            local=[{"id":1,"name":"Alex Example"}]
+            users=[user(101,"Alexander Example")]
+            with patch.object(module,"_shiftbase_config",return_value={"mock_dir":""}):
+                verify(users)
+                self.assertEqual(module._sb_payroll_verified_drivers(local,local,{1:"101"},users),{1:"101"})
+                self.assertEqual(module._sb_payroll_verified_drivers(local,local,{},users),{})
+                with self.assertRaisesRegex(ValueError,"Namen stimmen nicht überein"):
+                    verify([user(101,"Alexander Other")])
+                with self.assertRaisesRegex(ValueError,"Namen stimmen nicht überein"):
+                    verify([user(101,"Alexandra Example")])
+                with self.assertRaisesRegex(ValueError,"Namensvariante ist nicht eindeutig"):
+                    verify(users+[user(102,"Alex Example")])
+                with self.assertRaisesRegex(ValueError,"Shiftbase-ID kommt.*mehrfach"):
+                    verify(users+users)
+                self.assertEqual(module._sb_payroll_verified_drivers(local,local,{1:"101"},users+[user(102,"Alex Example")]),{})
+                with self.assertRaisesRegex(ValueError,"Shiftbase-ID mehrfach vergeben"):
+                    module._sb_verify_mapping_updates(conn,{1:"101"},{1:"101",2:"101"},live_users=users)
+                conn.execute("INSERT INTO drivers VALUES(2,'Alexander Example',1,0)")
+                with self.assertRaisesRegex(ValueError,"Namensvariante ist nicht eindeutig"):
+                    verify(users)
+                # The confidential PDF delivery still requires its separate exact live identity.
+                with patch.object(module,"_sbpay_cached_users",return_value=users):
+                    with self.assertRaises(module.ShiftbaseIntegrationError):
+                        module._sbpay_assert_shiftbase_recipient("101","Alex Example")
+        finally:
+            conn.close()
+
+
 if __name__=="__main__":
     unittest.main()
