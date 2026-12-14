@@ -4134,6 +4134,39 @@ def _sb_verified_directory(users):
             Counter(name for _, name in pairs))
 
 
+def _sb_shared_name_variant_key(name):
+    """Narrow reviewed first-name variant for the shared time/absence mapping.
+
+    Input is a normalized full name. Only Alex/Alexander with the SAME
+    surname qualifies. Never use this for automatic ID suggestions,
+    DATEV recipient matching, or confidential payroll delivery.
+    """
+    parts = name.split()
+    if len(parts) == 2 and parts[0] in ('alex', 'alexander'):
+        return 'alexander ' + parts[1]
+    return name
+
+
+def _sb_shared_mapping_matches(uid, name, pairs, uid_counts, name_counts, local_counts):
+    """Require one live ID and one unambiguous full name or narrow variant.
+
+    A differing name can only validate a selected/saved ID, never discover
+    one. Both spellings must be unique as a group in BOTH directories.
+    """
+    if not name or local_counts[name] != 1 or uid_counts[uid] != 1:
+        return False
+    if (uid, name) in pairs:
+        return name_counts[name] == 1
+    selected = [remote_name for remote_uid, remote_name in pairs if remote_uid == uid]
+    if len(selected) != 1:
+        return False
+    key = _sb_shared_name_variant_key(name)
+    if _sb_shared_name_variant_key(selected[0]) != key:
+        return False
+    return (sum(n for v,n in local_counts.items() if _sb_shared_name_variant_key(v)==key) == 1
+            and sum(n for v,n in name_counts.items() if _sb_shared_name_variant_key(v)==key) == 1)
+
+
 def _sb_verify_mapping_updates(conn, updates, resulting_map, live_users=None):
     """Validate *changed* mappings against live Shiftbase before saving anything.
 
@@ -4178,13 +4211,17 @@ def _sb_verify_mapping_updates(conn, updates, resulting_map, live_users=None):
             reason = 'Die ausgewählte Shiftbase-ID ist in der aktuellen Benutzerliste nicht eindeutig mit Namen vorhanden. Bitte die Seite neu laden.'
         elif uid_counts[uid] != 1:
             reason = 'Die ausgewählte Shiftbase-ID kommt in der aktuellen Benutzerliste mehrfach vor.'
-        elif (uid, name) not in pairs:
+        elif not _sb_shared_mapping_matches(uid,name,pairs,uid_counts,name_counts,local_name_counts):
             names = remote_display.get(uid, [])
             shown = names[0] if len(names) == 1 else 'nicht eindeutig'
-            reason = ('Die Namen stimmen nicht überein: Cloud „' + local_display[did]
-                      + '“, Shiftbase „' + shown + '“. Bitte die Schreibweise und Identität im Originalsystem prüfen.')
-        elif name_counts[name] != 1:
-            reason = 'Der Name kommt in Shiftbase mehrfach vor. Bitte die doppelten Profile in Shiftbase prüfen.'
+            if (uid,name) in pairs:
+                reason = 'Der Name kommt in Shiftbase mehrfach vor. Bitte die doppelten Profile in Shiftbase prüfen.'
+            elif any(remote_uid == uid and _sb_shared_name_variant_key(remote_name) == _sb_shared_name_variant_key(name)
+                     for remote_uid,remote_name in pairs):
+                reason = 'Namensvariante ist nicht eindeutig: Alex/Alexander kommt mit diesem Nachnamen mehrfach vor. Bitte die Profile prüfen.'
+            else:
+                reason = ('Die Namen stimmen nicht überein: Cloud „' + local_display[did]
+                          + '“, Shiftbase „' + shown + '“. Bitte die Schreibweise und Identität im Originalsystem prüfen.')
         if reason:
             # base_page currently renders flash messages as HTML, so escape
             # any display names derived from the Cloud or remote API here.
@@ -4240,9 +4277,8 @@ def admin_shiftbase_mapping_audit():
         uid = str(person['shiftbase_user_id'] or '')
         normalized = _sbpay_norm(person['name'])
         valid = (online and bool(person['is_active']) and bool(uid) and
-                 all_ids[uid] == 1 and local_counts[normalized] == 1 and
-                 uid_counts[uid] == 1 and remote_name_counts[normalized] == 1 and
-                 (uid, normalized) in pairs)
+                 all_ids[uid] == 1 and
+                 _sb_shared_mapping_matches(uid,normalized,pairs,uid_counts,remote_name_counts,local_counts))
         if valid:
             status = 'ID und Name live eindeutig bestätigt'
             confirmed += 1
@@ -4834,6 +4870,8 @@ def _sb_payroll_verified_drivers(drivers, all_local, mappings, users, manual=Non
     pairs = {(uid,_sb_payroll_identity_key(name)) for uid,name in directory.items()}
     remote_names = Counter(name for _,name in pairs)
     local_names = Counter(_sb_payroll_identity_key(row['name']) for row in all_local)
+    shared_pairs, shared_uid_counts, shared_name_counts = _sb_verified_directory(users)
+    shared_local_counts = Counter(_sbpay_norm(row['name']) for row in all_local)
     reserved = set(mappings.values()) | set(manual.values())
     manual_counts = Counter(manual.values())
     verified = {}
@@ -4846,6 +4884,14 @@ def _sb_payroll_verified_drivers(drivers, all_local, mappings, users, manual=Non
                 verified[did] = uid
             continue
         uid = mappings.get(did)
+        # Explicit saved mapping only. No automatic discovery via this alias.
+        raw_name = _sbpay_norm(d['name'])
+        if (uid and uid in directory and (uid,raw_name) not in shared_pairs
+                and uid not in manual_counts and list(mappings.values()).count(uid)==1
+                and _sb_shared_mapping_matches(uid,raw_name,shared_pairs,shared_uid_counts,
+                                               shared_name_counts,shared_local_counts)):
+            verified[did] = uid
+            continue
         if not key or local_names[key]!=1 or remote_names[key]!=1:
             continue
         if uid:
@@ -5120,15 +5166,15 @@ def _sb_report(conn,year,month,users,times,absences):
             absence_by_user[uid].append({'von':max(astart,start),'bis':min(aend,end),'art':_sb_absence_name(ab),'status':str(_sb_value(ab,'status') or 'unbekannt')})
     result=[]
     from collections import Counter as _SBNamesCount
-    real_name_count = _SBNamesCount(_sbpay_shiftbase_name_key(_sb_user_display(u)) for u in known_users.values())
+    shared_pairs, shared_uid_counts, real_name_count = _sb_verified_directory(users)
     local_name_count = _SBNamesCount(_sbpay_norm(r['name']) for r in local)
+    mapped_id_count = _SBNamesCount(mappings.values())
     for r in local:
         uid=mappings.get(r['driver_id'])
         local_name = _sbpay_norm(r['name'])
-        mapping_confirmed = bool(uid and uid in known_users and
-                                 local_name and local_name_count[local_name] == 1 and
-                                 real_name_count[local_name] == 1 and
-                                 _sbpay_shiftbase_name_key(_sb_user_display(known_users[uid])) == local_name)
+        mapping_confirmed = bool(uid and uid in known_users and mapped_id_count[uid] == 1 and
+                                 _sb_shared_mapping_matches(uid,local_name,shared_pairs,shared_uid_counts,
+                                                            real_name_count,local_name_count))
         # A wrong/stale ID may exist historically. Never attribute its hours to
         # another Cloud employee, even in the read-only monthly comparison.
         selected=entries.get(uid,[]) if mapping_confirmed else []
@@ -15237,7 +15283,7 @@ def admin_employee_mapping():
     .central-save button{width:auto}.central-save [role=status]{font-size:.9em}
     </style>
     <div class="card"><h2>Mitarbeiterzuordnung</h2>
-    <p>Shiftbase und DATEV pro Fahrer auswählen und alles gemeinsam speichern. Eindeutige Namensübereinstimmungen sind vorausgewählt.</p>
+    <p>Shiftbase und DATEV pro Fahrer auswählen und alles gemeinsam speichern. Eindeutige Namensübereinstimmungen sind vorausgewählt. Alex/Alexander mit identischem Nachnamen kann bei eindeutigem Profil manuell ausgewählt werden.</p>
     <form method="get" class="central-toolbar"><label>DATEV-Import <select name="batch_id" onchange="this.form.submit()">{% for b in batches %}<option value="{{b.id}}" {% if b.id==batch_id %}selected{% endif %}>{{'%02d'|format(b.month)}}/{{b.year}}</option>{% endfor %}</select></label><a class="btn small" href="{{url_for('admin_shiftbase_payroll')}}">Neue PDF importieren</a></form>
     {% if not directory %}<p class="muted">Shiftbase-Liste nicht verfügbar. Bestehende IDs bleiben unverändert.</p>{% endif %}
     <div class="central-toolbar"><label>Suche <input id="central-map-search" type="search" placeholder="Mitarbeiter oder Personalnummer"></label>
