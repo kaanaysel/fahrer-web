@@ -21,7 +21,7 @@ try:
 except Exception:
     ZoneInfo = None
 
-from flask import Flask, abort, flash, get_flashed_messages, jsonify, redirect, render_template_string, request, send_file, session, url_for, make_response
+from flask import Flask, abort, flash, get_flashed_messages, jsonify, redirect, render_template, render_template_string, request, send_file, session, url_for, make_response
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
@@ -3282,150 +3282,139 @@ def disposition_dashboard():
     return render_template_string("""<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Disposition Dashboard</title><style>{{ css }}</style></head><body><main class="main"><div class="top"><div><div class="title">Dashboard</div><div class="subtitle">Angemeldet als <span class="badge">{{ session['dispo_name'] }}</span></div></div><a class="btn small" href="{{ url_for('driver_logout') }}">Logout</a></div><div class="card"><div class="actions" style="justify-content:space-between;margin-bottom:10px"><h2 style="margin:0">Aktuelle Salden</h2><div class="actions"><span class="muted">Sortieren nach:</span><a class="btn small {{ 'primary' if sort_mode=='asc' else '' }}" href="{{ url_for('disposition_dashboard', sort='asc') }}">Aufsteigend</a><a class="btn small {{ 'primary' if sort_mode=='desc' else '' }}" href="{{ url_for('disposition_dashboard', sort='desc') }}">Absteigend</a><a class="btn small {{ 'primary' if sort_mode=='order' else '' }}" href="{{ url_for('disposition_dashboard') }}">Fahrer-Reihenfolge</a></div></div><div class="table-wrap"><table style="min-width:420px"><tr><th>Fahrer</th><th class="right">Saldo</th></tr>{% for r in balances %}<tr><td>{{ r['name'] }}</td><td class="right {{ signed_class(r['bal'] if r['bal'] is not none else r['starting_balance']) }}">{{ fmt_signed(r['bal'] if r['bal'] is not none else r['starting_balance']) }}</td></tr>{% endfor %}</table></div></div></main></body></html>""", css=BASE_CSS, balances=balances, fmt_signed=fmt_signed, signed_class=signed_class, sort_mode=sort_mode)
 
 
+def _driver_overview(conn, driver, requested_year):
+    did = int(driver["id"])
+    group = get_group_for_driver(conn, did)
+    member_ids = tuple(group["member_ids"]) if group else (did,)
+    marks = ",".join("?" for _ in member_ids)
+    payroll = _portal_payroll_periods(conn, did)
+    released = conn.execute(f"""
+        SELECT DISTINCT m.year, m.month
+        FROM monthly_data m
+        JOIN month_releases mr ON mr.year=m.year AND mr.month=m.month AND mr.is_released=1
+        WHERE m.driver_id IN ({marks})
+        ORDER BY m.year DESC, m.month DESC
+    """, member_ids).fetchall()
+    periods = {(int(r["year"]), int(r["month"])) for r in released}
+    visible = periods | payroll
+    years = sorted({y for y, _ in visible}, reverse=True)
+    year = requested_year if requested_year in years else (years[0] if years else None)
+    balance = driver["starting_balance"]
+    individual_rows = {}
+    if group:
+        if released:
+            latest = released[0]
+            balance = make_group_month_summary(conn, group, latest["year"], latest["month"])["new_balance"]
+    elif released:
+        latest = released[0]
+        balance = conn.execute(
+            "SELECT new_balance FROM monthly_data WHERE driver_id=? AND year=? AND month=?",
+            (did, latest["year"], latest["month"]),
+        ).fetchone()["new_balance"]
+        individual_rows = {int(r["month"]): r for r in conn.execute("""
+            SELECT m.month, m.worked_hours, m.payroll_hours, m.difference_hours,
+                   m.previous_balance, m.new_balance, m.bonus_hours, m.deduction_hours,
+                   m.bonus_comment, m.deduction_comment, m.v_note, m.v_enabled
+            FROM monthly_data m
+            JOIN month_releases mr ON mr.year=m.year AND mr.month=m.month AND mr.is_released=1
+            WHERE m.driver_id=? AND m.year=?
+        """, (did, year)).fetchall()}
+
+    items_by_month = {}
+    if year is not None:
+        for item in conn.execute(f"""
+            SELECT m.month, m.driver_id, ai.kind, ai.hours, ai.note
+            FROM adjustment_items ai
+            JOIN monthly_data m ON m.id=ai.monthly_data_id
+            JOIN month_releases mr ON mr.year=m.year AND mr.month=m.month AND mr.is_released=1
+            WHERE m.driver_id IN ({marks}) AND m.year=?
+            ORDER BY ai.id
+        """, member_ids + (year,)).fetchall():
+            items_by_month.setdefault(int(item["month"]), []).append(dict(item))
+    names = {int(member["id"]): member["name"] for member in group["members"]} if group else {}
+    cards = []
+    for _, month in sorted((p for p in visible if p[0] == year), reverse=True):
+        row = None
+        items = items_by_month.get(month, [])
+        if (year, month) in periods:
+            if group:
+                row = make_group_month_summary(conn, group, year, month)
+                for item in items:
+                    item["note"] = f"{names[int(item['driver_id'])]}: {item['note']}"
+                group_month = get_group_month_override(conn, int(group["group"]["id"]), year, month)
+                if group_month:
+                    items = list(get_group_adjustment_items(conn, int(group_month["id"]))) + items
+            else:
+                row = individual_rows[month]
+        cards.append(dict(month=month, row=row, adjustments=items, payroll=(year, month) in payroll))
+    return dict(years=years, year=year, bal=balance, cards=cards, group_name=group["name"] if group else None)
+
+
 @app.get("/jahre")
 @driver_login_required
 def driver_years():
     did = int(session["driver_db_id"])
     with db_conn() as conn:
-        driver = get_driver_by_db_id(conn,did)
-        if not driver or not int(driver["is_active"]) or int(row_get(driver, "is_disposition", 0) or 0) == 1:
-            session.clear(); return redirect(url_for("driver_login"))
-        group = get_group_for_driver(conn, did)
-        if group:
-            placeholders = ",".join(["?"] * len(group["member_ids"]))
-            years = conn.execute(f"""
-                SELECT m.year, COUNT(DISTINCT m.month) cnt
-                FROM monthly_data m
-                JOIN month_releases mr ON mr.year=m.year AND mr.month=m.month AND mr.is_released=1
-                WHERE m.driver_id IN ({placeholders})
-                GROUP BY m.year
-                ORDER BY m.year DESC
-            """, tuple(group["member_ids"])).fetchall()
-            latest_year_month = conn.execute(f"""
-                SELECT m.year, m.month
-                FROM monthly_data m
-                JOIN month_releases mr ON mr.year=m.year AND mr.month=m.month AND mr.is_released=1
-                WHERE m.driver_id IN ({placeholders})
-                ORDER BY m.year DESC, m.month DESC
-                LIMIT 1
-            """, tuple(group["member_ids"])).fetchone()
-            bal = make_group_month_summary(conn, group, int(latest_year_month["year"]), int(latest_year_month["month"]))["new_balance"] if latest_year_month else driver["starting_balance"]
-        else:
-            years = conn.execute("""
-                SELECT m.year, COUNT(*) cnt
-                FROM monthly_data m
-                JOIN month_releases mr ON mr.year=m.year AND mr.month=m.month AND mr.is_released=1
-                WHERE m.driver_id=?
-                GROUP BY m.year
-                ORDER BY m.year DESC
-            """, (did,)).fetchall()
-            latest = conn.execute("""
-                SELECT m.new_balance
-                FROM monthly_data m
-                JOIN month_releases mr ON mr.year=m.year AND mr.month=m.month AND mr.is_released=1
-                WHERE m.driver_id=?
-                ORDER BY m.year DESC, m.month DESC, m.id DESC
-                LIMIT 1
-            """, (did,)).fetchone()
-            bal = latest["new_balance"] if latest else driver["starting_balance"]
-        payroll_periods = _portal_payroll_periods(conn,did)
-        # Existing released month counts plus payroll-only periods, without duplicates.
-        member_ids = tuple(group['member_ids']) if group else (did,)
-        marks = ','.join(['?']*len(member_ids))
-        visible = {(int(x['year']),int(x['month'])) for x in conn.execute(
-            f'SELECT DISTINCT m.year,m.month FROM monthly_data m JOIN month_releases mr ON mr.year=m.year AND mr.month=m.month AND mr.is_released=1 WHERE m.driver_id IN ({marks})',member_ids).fetchall()}
-        from collections import Counter
-        year_counts=Counter(y for y,m in visible | payroll_periods)
-        years=[dict(year=y,cnt=year_counts[y]) for y in sorted(year_counts,reverse=True)]
-    return render_template_string("""<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Fahrerportal</title><style>{{ css }}</style></head><body><main class="main"><div class="top"><div><div class="title">Fahrerportal</div><div class="subtitle">Angemeldet als <span class="badge">{{ session['driver_name'] }}</span></div></div><a class="btn small" href="{{ url_for('driver_logout') }}">Logout</a></div><div class="card"><h2>Aktueller Stand: <span class="{{ signed_class(bal) }}">{{ fmt_signed(bal) }}</span></h2>{% if years %}<div class="driver-grid">{% for y in years %}<a class="month-card" href="{{ url_for('driver_months_for_year', year=y['year']) }}"><strong>{{ y['year'] }}</strong>{{ y['cnt'] }} Monat(e)</a>{% endfor %}</div>{% else %}<p class="muted">Es ist noch kein Monat für dich freigegeben.</p>{% endif %}</div></main></body></html>""", css=BASE_CSS, years=years, bal=bal, fmt_signed=fmt_signed, signed_class=signed_class)
+        driver = _portal_payroll_driver(conn, did)
+        if not driver:
+            session.clear()
+            return redirect(url_for("driver_login"))
+        overview = _driver_overview(conn, driver, request.args.get("jahr", type=int))
+    return render_template("driver_overview.html", css=BASE_CSS, months=MONATE,
+                           fmt_hours=fmt_hours, fmt_signed=fmt_signed,
+                           signed_class=signed_class, row_get=row_get,
+                           fmt_v_display=fmt_v_display, **overview)
 
 
 @app.get("/jahr/<int:year>")
 @driver_login_required
-def driver_months_for_year(year:int):
-    did = int(session["driver_db_id"])
-    with db_conn() as conn:
-        if not _portal_payroll_driver(conn,did): abort(404)
-        payroll_months = {m for y,m in _portal_payroll_periods(conn,did) if y==year}
-        group = get_group_for_driver(conn, did)
-        if group:
-            placeholders = ",".join(["?"] * len(group["member_ids"]))
-            month_nums = [int(r["month"]) for r in conn.execute(f"""
-                SELECT DISTINCT m.month
-                FROM monthly_data m
-                JOIN month_releases mr ON mr.year=m.year AND mr.month=m.month AND mr.is_released=1
-                WHERE m.driver_id IN ({placeholders}) AND m.year=?
-                ORDER BY m.month
-            """, tuple(group["member_ids"])+(year,)).fetchall()]
-            rows = [make_group_month_summary(conn, group, year, m) for m in month_nums]
-        else:
-            rows = conn.execute("""
-                SELECT m.*, doc.id AS doc_id
-                FROM monthly_data m
-                JOIN month_releases mr ON mr.year=m.year AND mr.month=m.month AND mr.is_released=1
-                LEFT JOIN documents doc ON doc.driver_id=m.driver_id AND doc.year=m.year AND doc.month=m.month
-                WHERE m.driver_id=? AND m.year=?
-                ORDER BY m.month
-            """, (did,year)).fetchall()
-        display = {int(r['month']):dict(r) for r in rows}
-        for m in payroll_months:
-            if m not in display: display[m]={'month':m,'payroll_only':True}
-        rows=[dict(display[m],has_payroll=m in payroll_months) for m in sorted(display)]
-    return render_template_string("""<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{ year }}</title><style>{{ css }}</style></head><body><main class="main"><div class="top"><div><div class="title">{{ year }}</div><div class="subtitle">{{ session['driver_name'] }}</div></div><div class="actions"><a class="btn small" href="{{ url_for('driver_years') }}">Zurück</a><a class="btn small" href="{{ url_for('driver_logout') }}">Logout</a></div></div><div class="card">{% if rows %}<div class="driver-grid">{% for r in rows %}<a class="month-card" href="{{ url_for('driver_month_detail', year=year, month=r['month']) }}"><strong>{{ months[r['month']] }}</strong>{% if not r.payroll_only %}<div>Differenz: <span class="{{ signed_class(r['difference_hours']) }}">{{ fmt_signed(r['difference_hours']) }}</span></div><div>Neuer Stand: <span class="{{ signed_class(r['new_balance']) }}">{{ fmt_signed(r['new_balance']) }}</span></div>{% endif %}{% if r.has_payroll %}<div style="margin-top:7px;color:#067647;font-weight:800">Lohnabrechnung verfügbar</div>{% endif %}</a>{% endfor %}</div>{% else %}<p class="muted">Für dieses Jahr ist noch kein Monat freigegeben.</p>{% endif %}</div></main></body></html>""", css=BASE_CSS, rows=rows, year=year, months=MONATE, fmt_signed=fmt_signed, signed_class=signed_class)
+def driver_months_for_year(year: int):
+    return redirect(url_for("driver_years", jahr=year))
 
 
 @app.get("/jahr/<int:year>/<int:month>")
 @driver_login_required
-def driver_month_detail(year:int, month:int):
+def driver_month_detail(year: int, month: int):
     did = int(session["driver_db_id"])
     with db_conn() as conn:
-        if month not in MONATE or not _portal_payroll_driver(conn,did): abort(404)
-        has_payroll=(year,month) in _portal_payroll_periods(conn,did)
-        if not is_month_released(conn, year, month):
-            if has_payroll: return _portal_payroll_only_month(year,month)
+        driver = _portal_payroll_driver(conn, did)
+        if month not in MONATE or not driver:
+            abort(404)
+        view = _driver_overview(conn, driver, year)
+        if view["year"] != year or not any(card["month"] == month for card in view["cards"]):
+            abort(404)
+    return redirect(url_for("driver_years", jahr=year, _anchor=f"monat-{month}"))
+
+
+@app.get("/jahr/<int:year>/<int:month>/stundenuebersicht.pdf")
+@driver_login_required
+def driver_hours_pdf(year: int, month: int):
+    did = int(session["driver_db_id"])
+    with db_conn() as conn:
+        if month not in MONATE or not _portal_payroll_driver(conn, did) or not is_month_released(conn, year, month):
             abort(404)
         group = get_group_for_driver(conn, did)
-        if group and has_payroll:
-            marks=','.join(['?']*len(group['member_ids']))
-            if not conn.execute(f'SELECT 1 FROM monthly_data WHERE driver_id IN ({marks}) AND year=? AND month=?',tuple(group['member_ids'])+(year,month)).fetchone():
-                return _portal_payroll_only_month(year,month)
+        member_ids = tuple(group["member_ids"]) if group else (did,)
+        marks = ",".join("?" for _ in member_ids)
+        if not conn.execute(
+            f"SELECT 1 FROM monthly_data WHERE driver_id IN ({marks}) AND year=? AND month=?",
+            member_ids + (year, month),
+        ).fetchone():
+            abort(404)
         if group:
-            r = make_group_month_summary(conn, group, year, month)
-            items = []
-            group_month = get_group_month_override(conn, int(group["group"]["id"]), year, month)
-            if group_month:
-                items.extend([dict(i) for i in get_group_adjustment_items(conn, int(group_month["id"]))])
-            for member in group["members"]:
-                for it in conn.execute("""
-                    SELECT ai.* FROM adjustment_items ai
-                    JOIN monthly_data m ON m.id=ai.monthly_data_id
-                    WHERE m.driver_id=? AND m.year=? AND m.month=?
-                    ORDER BY ai.id
-                """, (int(member["id"]), year, month)).fetchall():
-                    x = dict(it); x["note"] = f"{member['name']}: {it['note']}"; items.append(x)
-            doc = {"is_group": True}
-            group_name = group["name"]
-            group_mode = True
+            return redirect(url_for("download_group_pdf", year=year, month=month))
+        doc = conn.execute(
+            "SELECT id FROM documents WHERE driver_id=? AND year=? AND month=?",
+            (did, year, month),
+        ).fetchone()
+        if doc:
+            document_id = doc["id"]
         else:
-            r = conn.execute("SELECT * FROM monthly_data WHERE driver_id=? AND year=? AND month=?", (did,year,month)).fetchone()
-            if not r:
-                if has_payroll: return _portal_payroll_only_month(year,month)
+            document_id = create_driver_pdf(conn, did, year, month)
+            if not document_id:
                 abort(404)
-            recalc_month_adjustments(conn, int(r["id"]))
-            recalc_driver(conn, did)
-            create_driver_pdf(conn, did, year, month)
             conn.commit()
-            r = conn.execute("SELECT * FROM monthly_data WHERE driver_id=? AND year=? AND month=?", (did,year,month)).fetchone()
-            doc = conn.execute("SELECT * FROM documents WHERE driver_id=? AND year=? AND month=?", (did,year,month)).fetchone()
-            items = conn.execute("""
-                SELECT ai.* FROM adjustment_items ai
-                JOIN monthly_data m ON m.id=ai.monthly_data_id
-                WHERE m.driver_id=? AND m.year=? AND m.month=?
-                ORDER BY ai.id
-            """, (did, year, month)).fetchall()
-            group_name = ""
-            group_mode = False
-    return render_template_string("""<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Monatsdetails</title><style>{{ css }}</style></head><body><main class="main"><div class="top"><div><div class="title">{{ months[month] }} {{ year }}</div><div class="subtitle">{{ group_name if group_mode else session['driver_name'] }}</div></div><div class="actions"><a class="btn small" href="{{ url_for('driver_months_for_year', year=year) }}">Zurück</a><a class="btn small" href="{{ url_for('driver_logout') }}">Logout</a></div></div><div class="card"><div class="grid grid-3"><div class="kpi">Stunden<b>{{ fmt_hours(r['worked_hours']) }}</b></div><div class="kpi">Abrechnung<b>{{ fmt_hours(r['payroll_hours']) }}</b></div><div class="kpi">V<b class="{{ '' if row_v_enabled(r) else 'zero' }}">{{ fmt_v_display(row_get(r, 'v_note', ''), row_get(r, 'v_enabled', 0), True) }}</b></div><div class="kpi">Zuschüsse<b>{{ fmt_hours(r['bonus_hours']) }}</b><span class="muted">{{ r['bonus_comment'] or '-' }}</span></div><div class="kpi">Abzüge<b>{{ fmt_hours(r['deduction_hours']) }}</b><span class="muted">{{ r['deduction_comment'] or '-' }}</span></div><div class="kpi">Differenz<b class="{{ signed_class(r['difference_hours']) }}">{{ fmt_signed(r['difference_hours']) }}</b></div><div class="kpi">Alter Stand<b>{{ fmt_signed(r['previous_balance']) }}</b></div><div class="kpi">Neuer Stand<b class="{{ signed_class(r['new_balance']) }}">{{ fmt_signed(r['new_balance']) }}</b></div></div><h3>Einzelne Zuschüsse / Abzüge</h3>{% if items %}{% for it in items %}<div class="item-row"><span class="{{ 'pos' if it['kind']=='bonus' else 'neg' }}">{{ '+' if it['kind']=='bonus' else '-' }}{{ fmt_hours(it['hours']) }}</span><span>{{ it['note'] }}</span></div>{% endfor %}{% else %}<p class="muted">Keine Positionen vorhanden.</p>{% endif %}{% if group_mode %}<p><a class="btn primary" style="width:auto;margin-top:14px" href="{{ url_for('download_group_pdf', year=year, month=month) }}">Plus/Minus-PDF herunterladen</a></p>{% elif doc %}<p><a class="btn primary" style="width:auto;margin-top:14px" href="{{ url_for('download_pdf', document_id=doc['id']) }}">Plus/Minus-PDF herunterladen</a></p>{% endif %}{% if has_payroll %}<p><a class="btn primary" style="width:auto" href="{{ url_for('driver_payroll_pdf', year=year, month=month) }}">Lohnabrechnung / Sozialversicherung (PDF)</a></p>{% endif %}</div></main></body></html>""", css=BASE_CSS, has_payroll=has_payroll, r=r, doc=doc, items=items, year=year, month=month, months=MONATE, fmt_hours=fmt_hours, fmt_signed=fmt_signed, signed_class=signed_class, group_mode=group_mode, group_name=group_name, row_v_enabled=row_v_enabled, row_get=row_get, fmt_v_display=fmt_v_display)
+    return redirect(url_for("download_pdf", document_id=document_id))
 
 
 @app.get("/pdf/gruppe/<int:year>/<int:month>")
@@ -15031,12 +15020,9 @@ def driver_payroll_pdf(year,month):
     return _sbpay_no_cache(send_file(io.BytesIO(data),mimetype='application/pdf',as_attachment=True,download_name=f'Lohnabrechnung_{year}_{month:02d}.pdf',max_age=0))
 
 
-def _portal_payroll_only_month(year,month):
-    return _sbpay_no_cache(make_response(render_template_string('''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Monatsdetails</title><style>{{css}}</style></head><body><main class="main"><div class="top"><div><div class="title">{{months[month]}} {{year}}</div><div class="subtitle">{{session['driver_name']}}</div></div><div class="actions"><a class="btn small" href="{{url_for('driver_months_for_year',year=year)}}">Zurück</a><a class="btn small" href="{{url_for('driver_logout')}}">Logout</a></div></div><div class="card"><h3>Meine Dokumente</h3><a class="btn primary" style="width:auto" href="{{url_for('driver_payroll_pdf',year=year,month=month)}}">Lohnabrechnung / Sozialversicherung (PDF)</a><p class="muted">Die Plus/Minus-Monatsübersicht ist noch nicht freigegeben oder nicht vorhanden.</p></div></main></body></html>''',css=BASE_CSS,year=year,month=month,months=MONATE)))
-
 @app.after_request
 def _portal_payroll_private_pages(response):
-    if request.endpoint in ('driver_years','driver_months_for_year','driver_month_detail','driver_payroll_pdf'):
+    if request.endpoint in ('driver_years','driver_months_for_year','driver_month_detail','driver_payroll_pdf','driver_hours_pdf'):
         return _sbpay_no_cache(response)
     return response
 

@@ -29,6 +29,7 @@ PY
 
 # Die einzige, bisherige Flask-Anwendung – keine neue Webapp.
 COPY cloud_plus_minus_webapp.py payroll_audit.py payroll_audit_web.py ./
+COPY templates/ ./templates/
 
 # Das vorhandene Render-Volume bleibt bei /var/data gemountet.
 ENV PORTAL_DATA_DIR=/var/data

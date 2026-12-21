@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fahrerportal</title>
+  <style>
+    {{ css }}
+    .portal {max-width:1060px;margin:0 auto;padding:24px 18px 38px}
+    .portal h1,.portal h2,.portal h3,.portal p,.portal dl,.portal dd {margin:0}
+    .portal-header,.portal-toolbar,.portal-month-head {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+    .portal-header {margin-bottom:20px}
+    .portal-header p {color:var(--muted);margin-top:4px;overflow-wrap:anywhere}
+    .portal-toolbar {padding:14px 16px;margin-bottom:20px;background:#fff;border:1px solid var(--line);border-radius:16px}
+    .portal-toolbar b {display:block;margin-top:3px;font-size:1.55rem;font-variant-numeric:tabular-nums}
+    .portal-year {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+    .portal-year label {margin:0}
+    .portal-year select,.portal-year button {width:auto;min-height:44px}
+    .portal-heading {font-size:1.2rem;color:#0f2446;margin-bottom:10px!important}
+    .portal-month {padding:14px 16px;background:#fff;border:1px solid var(--line);border-radius:16px;margin-bottom:10px;scroll-margin-top:12px}
+    .portal-month:target {outline:2px solid #3476cf;outline-offset:2px}
+    .portal-month-head {margin-bottom:10px}
+    .portal-month h3 {font-size:1.05rem;color:#0f2446}
+    .portal-metrics {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:7px}
+    .portal-metrics > div {display:flex;flex-direction:column;justify-content:space-between;min-width:0;background:#f4f7fb;padding:8px;border-radius:10px}
+    .portal-metrics > div:last-child {background:#e8f0fd}
+    .portal-metrics dt {font-size:.77rem;line-height:1.2;color:#43546b;font-weight:650}
+    .portal-metrics dd {margin-top:4px;font-size:1.04rem;line-height:1.2;font-weight:800;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+    .portal-links {display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+    .portal a.btn,.portal details summary {display:inline-flex;align-items:center;justify-content:center;min-height:44px;width:auto;max-width:100%;text-align:left}
+    .portal details {margin-top:7px;border-top:1px solid var(--line)}
+    .portal details summary {cursor:pointer;justify-content:flex-start;display:list-item;padding:12px 0 8px;font-size:.88rem;font-weight:750;color:#164678}
+    .portal-details {display:grid;gap:6px;padding:0 0 8px}
+    .portal-details p {overflow-wrap:anywhere;white-space:pre-line}
+    .portal-details ul {padding-inline-start:20px;margin:0}
+    .portal a:focus-visible,.portal select:focus-visible,.portal button:focus-visible,.portal summary:focus-visible {outline:2px solid #174b93;outline-offset:3px}
+    @media(max-width:600px){
+      .portal {padding:15px 11px 26px}
+      .portal-header {margin-bottom:12px}
+      .portal-toolbar,.portal-month {padding:11px}
+      .portal-toolbar {margin-bottom:14px}
+      .portal-metrics {grid-template-columns:repeat(6,minmax(0,1fr));gap:5px}
+      .portal-metrics > div {grid-column:span 2;padding:6px}
+      .portal-metrics > div:nth-child(-n+2) {grid-column:span 3}
+      .portal-metrics dt {font-size:.72rem}
+      .portal-metrics dd {font-size:.98rem}
+    }
+  </style>
+</head>
+<body>
+<main class="portal">
+  <header class="portal-header">
+    <div><h1 class="title">Fahrerportal</h1><p>{{ session['driver_name'] }}{% if group_name %} · {{ group_name }}{% endif %}</p></div>
+    <a class="btn small" href="{{ url_for('driver_logout') }}">Abmelden</a>
+  </header>
+  <section class="portal-toolbar" aria-label="Stundenkonto und Jahr">
+    <div><span class="muted">Aktueller Stand</span><b class="{{ signed_class(bal) }}">{{ fmt_signed(bal) }} h</b></div>
+    {% if years %}
+    <form class="portal-year" action="{{ url_for('driver_years') }}" method="get">
+      <label for="portal-year">Jahr</label>
+      <select id="portal-year" name="jahr">
+        {% for y in years %}<option value="{{ y }}"{% if y == year %} selected{% endif %}>{{ y }}</option>{% endfor %}
+      </select>
+      {% if years|length > 1 %}<button type="submit">Anzeigen</button>{% endif %}
+    </form>
+    {% endif %}
+  </section>
+  <section aria-labelledby="portal-months">
+    <h2 class="portal-heading" id="portal-months">Monatsübersicht{% if year %} {{ year }}{% endif %}</h2>
+    {% for card in cards %}
+    {% set r = card.row %}
+    <article class="portal-month" id="monat-{{ card.month }}">
+      <div class="portal-month-head"><h3>{{ months[card.month] }}</h3></div>
+      {% if r is not none %}
+      <dl class="portal-metrics">
+        <div><dt>Geleistete Stunden</dt><dd>{{ fmt_hours(r['worked_hours']) }}</dd></div>
+        <div><dt>Stunden laut Abrechnung</dt><dd>{{ fmt_hours(r['payroll_hours']) }}</dd></div>
+        <div><dt>Differenz</dt><dd class="{{ signed_class(r['difference_hours']) }}">{{ fmt_signed(r['difference_hours']) }} h</dd></div>
+        <div><dt>Alter Stand</dt><dd>{{ fmt_signed(r['previous_balance']) }} h</dd></div>
+        <div><dt>Neuer Stand</dt><dd class="{{ signed_class(r['new_balance']) }}">{{ fmt_signed(r['new_balance']) }} h</dd></div>
+      </dl>
+      {% else %}
+      <p class="muted">Die Stundenübersicht ist noch nicht verfügbar.</p>
+      {% endif %}
+      <div class="portal-links">
+        {% if card.payroll %}
+        <a class="btn small primary" href="{{ url_for('driver_payroll_pdf', year=year, month=card.month) }}" aria-label="Lohnabrechnung {{ months[card.month] }} {{ year }} herunterladen">Lohnabrechnung (PDF)</a>
+        {% endif %}
+        {% if r is not none %}
+        <a class="btn small" href="{{ url_for('driver_hours_pdf', year=year, month=card.month) }}" aria-label="Stundenübersicht {{ months[card.month] }} {{ year }} herunterladen">Stundenübersicht (PDF)</a>
+        {% endif %}
+      </div>
+      {% if r is not none and (card.adjustments or r['bonus_hours'] or r['deduction_hours'] or r['bonus_comment'] or r['deduction_comment'] or row_get(r, 'v_note', '')) %}
+      <details>
+        <summary>Zuschüsse und Abzüge</summary>
+        <div class="portal-details">
+          {% if row_get(r, 'v_note', '') %}<p><b>V:</b> {{ fmt_v_display(row_get(r, 'v_note', ''), row_get(r, 'v_enabled', 0), true) }}</p>{% endif %}
+          {% if r['bonus_hours'] or r['bonus_comment'] %}<p><b>Zuschüsse:</b> {{ fmt_hours(r['bonus_hours']) }} {% if r['bonus_comment'] %}· {{ r['bonus_comment'] }}{% endif %}</p>{% endif %}
+          {% if r['deduction_hours'] or r['deduction_comment'] %}<p><b>Abzüge:</b> {{ fmt_hours(r['deduction_hours']) }} {% if r['deduction_comment'] %}· {{ r['deduction_comment'] }}{% endif %}</p>{% endif %}
+          {% if card.adjustments %}
+          <ul>{% for item in card.adjustments %}<li>{{ '+' if item['kind'] == 'bonus' else '−' }}{{ fmt_hours(item['hours']|abs) }} · {{ item['note'] }}</li>{% endfor %}</ul>
+          {% endif %}
+        </div>
+      </details>
+      {% endif %}
+    </article>
+    {% else %}
+    <p class="portal-month muted">Es sind noch keine Monatswerte oder Lohnabrechnungen für dich verfügbar.</p>
+    {% endfor %}
+  </section>
+</main>
+</body>
+</html>
